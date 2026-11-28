@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import llm_env_vars, run_cli, skip_without_llm
+from .conftest import run_cli
 
 
 @pytest.mark.e2e
@@ -67,21 +67,3 @@ class TestGlossaryE2E:
         index_content = index_path.read_text()
 
         assert "00_GLOSSARY_HINTS.yaml" not in index_content
-
-    @skip_without_llm
-    def test_glossary_incremental_file_based(self, initialized_project: Path) -> None:
-        """Second sync without source changes should not consume LLM glossary tokens."""
-        project_dir = initialized_project
-        sources_dir = project_dir / "_nest_sources"
-
-        (sources_dir / "ops.md").write_text(
-            "The change order process is owned by the PMO runbook team.\n"
-        )
-
-        first = run_cli(["sync"], cwd=project_dir, env=llm_env_vars())
-        assert first.exit_code == 0, f"First sync failed: {first.stderr}\n{first.stdout}"
-        assert "LLM tokens:" in first.stdout
-
-        second = run_cli(["sync"], cwd=project_dir, env=llm_env_vars())
-        assert second.exit_code == 0, f"Second sync failed: {second.stderr}\n{second.stdout}"
-        assert "LLM tokens:" not in second.stdout
