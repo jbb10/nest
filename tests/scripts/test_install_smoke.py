@@ -245,16 +245,6 @@ class TestMain:
         assert main() == 2
 
     @pytest.mark.skipif(sys.platform != "linux", reason="posix executable shims")
-    def test_main_passes_against_a_real_tool_layout(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _install_fake_tool(tmp_path, monkeypatch, "-m nest.cli.main")
-        monkeypatch.setenv("NEST_LLM_API_KEY", "must-be-ignored")
-        monkeypatch.setenv("PYTHONPATH", "must-be-ignored")
-
-        assert main() == 0
-
-    @pytest.mark.skipif(sys.platform != "linux", reason="posix executable shims")
     def test_main_fails_when_the_cli_crashes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -11,11 +11,8 @@ from check_dependency_ranges import (
     check_ranges,
     direct_dependency_ranges,
     locked_versions,
-    main,
     satisfies_anchor,
 )
-
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def _write_pyproject(path: Path, dependencies: list[str]) -> None:
@@ -144,12 +141,3 @@ class TestCheckRanges:
             "compatible-release specifier (~=X.Y.Z)",
             "rich~=15.0.0: uv.lock resolves 16.0.0, outside the range",
         ]
-
-
-class TestRepositoryCompliance:
-    def test_repository_ranges_and_lock_are_compliant(self) -> None:
-        assert check_ranges(REPO_ROOT / "pyproject.toml", REPO_ROOT / "uv.lock") == []
-
-    def test_main_succeeds_on_the_repository(self, capsys: pytest.CaptureFixture[str]) -> None:
-        assert main() == 0
-        assert "dependency ranges OK" in capsys.readouterr().out

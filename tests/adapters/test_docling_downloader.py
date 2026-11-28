@@ -1,20 +1,23 @@
-"""Tests for DoclingModelDownloader adapter."""
+"""Tests for DoclingModelDownloader against real cache directories.
 
+Docling's SDK is replaced at the lazy-import seams by a fake backend that
+writes the same cache folders and records the calls it receives.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from nest.adapters.docling_downloader import DoclingModelDownloader
 from nest.core.exceptions import ModelError
 
-# Shared patch targets for the lazy import helpers
-_SETTINGS_TARGET = "nest.adapters.docling_downloader._get_docling_settings"
-_DOWNLOAD_TARGET = "nest.adapters.docling_downloader._get_download_models"
-_ENGINE_DOWNLOADS_TARGET = "nest.adapters.docling_downloader._get_engine_model_downloads"
-_HF_HUB_CACHE_TARGET = "nest.adapters.docling_downloader._get_hf_hub_cache_dir"
-
-# Hub cache folder names for the models docling's inference engines load
+_MODULE = "nest.adapters.docling_downloader"
+_DOCLING_FOLDER = "docling-project--docling-models"
 _ENGINE_REPOS = (
     "docling-project--docling-layout-heron",
     "docling-project--DocumentFigureClassifier-v2.5",
@@ -22,319 +25,179 @@ _ENGINE_REPOS = (
 )
 
 
-def _mock_settings(tmp_path: Path) -> MagicMock:
-    """Create a mock settings object pointing cache_dir at tmp_path."""
-    mock = MagicMock()
-    mock.cache_dir = tmp_path
-    return mock
+class FakeBackend:
+    """Stands in for the docling SDK and records downloads."""
+
+    def __init__(self, cache_root: Path, hub: Path) -> None:
+        self.cache_root = cache_root
+        self.hub = hub
+        self.download_calls: list[dict[str, object]] = []
+        self.engine_progress: list[bool] = []
+        self.failures: list[Exception] = []
+        self.hub_failures: list[Exception] = []
+        self.free_bytes = 10 * 1024**3
+        self.sleeps: list[float] = []
+
+    def download_models(self, **kwargs: object) -> None:
+        self.download_calls.append(kwargs)
+        if self.failures:
+            raise self.failures.pop(0)
+        (self.cache_root / "models" / _DOCLING_FOLDER).mkdir(parents=True, exist_ok=True)
+
+    def engine_downloads(self) -> dict[str, Callable[[bool], None]]:
+        def make(repo: str) -> Callable[[bool], None]:
+            def download(progress: bool) -> None:
+                if self.hub_failures:
+                    raise self.hub_failures.pop(0)
+                self.engine_progress.append(progress)
+                (self.hub / f"models--{repo}").mkdir(parents=True, exist_ok=True)
+
+            return download
+
+        return {repo: make(repo) for repo in _ENGINE_REPOS}
 
 
-def _mock_engine_downloads() -> dict[str, MagicMock]:
-    """Engine model downloads with one mock per hub cache folder."""
-    return {repo: MagicMock(name=repo) for repo in _ENGINE_REPOS}
+@pytest.fixture
+def backend(tmp_path: Path):
+    fake = FakeBackend(tmp_path / "docling", tmp_path / "hub")
+    usage = lambda _path: SimpleNamespace(free=fake.free_bytes)  # noqa: E731
+    with (
+        patch(
+            f"{_MODULE}._get_docling_settings",
+            return_value=SimpleNamespace(cache_dir=fake.cache_root),
+        ),
+        patch(f"{_MODULE}._get_download_models", return_value=fake.download_models),
+        patch(f"{_MODULE}._get_engine_model_downloads", side_effect=fake.engine_downloads),
+        patch(f"{_MODULE}._get_hf_hub_cache_dir", return_value=fake.hub),
+        patch(f"{_MODULE}.shutil.disk_usage", side_effect=usage),
+        patch(f"{_MODULE}.time.sleep", side_effect=fake.sleeps.append),
+    ):
+        yield fake
 
 
-def _seed_docling_cache(tmp_path: Path) -> None:
-    """Create a warm docling cache: required folders plus completion marker."""
-    cache_dir = tmp_path / "models" / "docling-project--docling-models"
-    cache_dir.mkdir(parents=True)
-    (tmp_path / "models" / DoclingModelDownloader.MARKER_FILENAME).touch()
+def _warm_docling_cache(backend: FakeBackend, *, marker: bool = True) -> None:
+    models = backend.cache_root / "models"
+    (models / _DOCLING_FOLDER).mkdir(parents=True)
+    if marker:
+        (models / DoclingModelDownloader.MARKER_FILENAME).touch()
 
 
-def _seed_hub_cache(hub_path: Path, repos: tuple[str, ...] = _ENGINE_REPOS) -> None:
-    """Create hub cache folders for the given repos."""
+def _warm_hub_cache(backend: FakeBackend, repos: tuple[str, ...] = _ENGINE_REPOS) -> None:
     for repo in repos:
-        (hub_path / f"models--{repo}").mkdir(parents=True)
+        (backend.hub / f"models--{repo}").mkdir(parents=True)
 
 
-class TestDoclingModelDownloader:
-    """Tests for DoclingModelDownloader adapter."""
-
-    def test_are_models_cached_when_folders_exist(self, tmp_path: Path) -> None:
-        """Test cache detection returns True when folders and marker exist."""
-        downloader = DoclingModelDownloader()
-        hub_path = tmp_path / "hub"
-        _seed_docling_cache(tmp_path)
-        _seed_hub_cache(hub_path)
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_HF_HUB_CACHE_TARGET, return_value=hub_path),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=_mock_engine_downloads()),
-        ):
-            result = downloader.are_models_cached()
-        assert result is True
-
-    def test_are_models_cached_when_marker_missing(self, tmp_path: Path) -> None:
-        """Test cache detection returns False when folders exist but marker is absent."""
-        downloader = DoclingModelDownloader()
-        cache_dir = tmp_path / "models" / "docling-project--docling-models"
-        cache_dir.mkdir(parents=True)
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            result = downloader.are_models_cached()
-        assert result is False
-
-    def test_are_models_cached_when_folders_missing(self, tmp_path: Path) -> None:
-        """Test cache detection returns False when folders missing."""
-        downloader = DoclingModelDownloader()
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            result = downloader.are_models_cached()
-        assert result is False
-
-    def test_get_cache_path_returns_models_directory(self, tmp_path: Path) -> None:
-        """Test cache path returns settings.cache_dir/models."""
-        downloader = DoclingModelDownloader()
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            result = downloader.get_cache_path()
-        assert result == tmp_path / "models"
-
-    def test_download_if_needed_when_already_cached(self, tmp_path: Path) -> None:
-        """Test download skipped when models already cached."""
-        downloader = DoclingModelDownloader()
-        hub_path = tmp_path / "hub"
-        _seed_docling_cache(tmp_path)
-        _seed_hub_cache(hub_path)
-        mock_download = MagicMock()
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_HF_HUB_CACHE_TARGET, return_value=hub_path),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=_mock_engine_downloads()),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-        ):
-            result = downloader.download_if_needed(progress=True)
-        assert result is False
-        mock_download.assert_not_called()
-
-    def test_download_if_needed_when_not_cached(self, tmp_path: Path) -> None:
-        """Test download occurs when models not cached."""
-        downloader = DoclingModelDownloader()
-        mock_download = MagicMock()
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=_mock_engine_downloads()),
-        ):
-            result = downloader.download_if_needed(progress=True)
-        assert result is True
-        mock_download.assert_called_once_with(
-            output_dir=None,
-            force=False,
-            progress=True,
-            with_layout=True,
-            with_tableformer=True,
-            with_code_formula=True,
-            with_picture_classifier=True,
-            with_rapidocr=True,
-        )
-
-    @patch("nest.adapters.docling_downloader.time.sleep")
-    def test_download_retries_on_network_error(self, mock_sleep: MagicMock, tmp_path: Path) -> None:
-        """Test download retries on network errors."""
-        downloader = DoclingModelDownloader()
-        mock_download = MagicMock(
-            side_effect=[
-                ConnectionError("Network error"),
-                ConnectionError("Network error"),
-                None,
-            ]
-        )
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=_mock_engine_downloads()),
-        ):
-            result = downloader.download_if_needed(progress=True)
-        assert result is True
-        assert mock_download.call_count == 3
-        assert mock_sleep.call_count == 2
-
-    @patch("nest.adapters.docling_downloader.time.sleep")
-    def test_download_raises_model_error_after_max_retries(
-        self, mock_sleep: MagicMock, tmp_path: Path
+class TestModelCacheDetection:
+    def test_cached_only_when_marker_docling_folder_and_every_hub_folder_exist(
+        self, backend: FakeBackend
     ) -> None:
-        """Test ModelError raised after all retries exhausted."""
         downloader = DoclingModelDownloader()
-        mock_download = MagicMock(side_effect=ConnectionError("Network error"))
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-        ):
-            with pytest.raises(ModelError) as exc_info:
-                downloader.download_if_needed(progress=True)
+        assert downloader.are_models_cached() is False  # nothing
+
+        _warm_docling_cache(backend, marker=False)
+        _warm_hub_cache(backend)
+        assert downloader.are_models_cached() is False  # folders without marker
+
+        (backend.cache_root / "models" / DoclingModelDownloader.MARKER_FILENAME).touch()
+        assert downloader.are_models_cached() is True
+
+    def test_marker_without_docling_folder_is_not_cached(self, backend: FakeBackend) -> None:
+        models = backend.cache_root / "models"
+        models.mkdir(parents=True)
+        (models / DoclingModelDownloader.MARKER_FILENAME).touch()
+        _warm_hub_cache(backend)
+
+        assert DoclingModelDownloader().are_models_cached() is False
+
+    def test_missing_hub_folder_is_not_cached(self, backend: FakeBackend) -> None:
+        _warm_docling_cache(backend)
+        _warm_hub_cache(backend, repos=_ENGINE_REPOS[:2])
+
+        assert DoclingModelDownloader().are_models_cached() is False
+
+
+class TestDownload:
+    def test_download_warms_both_caches_and_second_call_is_skipped(
+        self, backend: FakeBackend
+    ) -> None:
+        downloader = DoclingModelDownloader()
+
+        assert downloader.download_if_needed(progress=True) is True
+        assert backend.download_calls == [
+            {
+                "output_dir": None,
+                "force": False,
+                "progress": True,
+                "with_layout": True,
+                "with_tableformer": True,
+                "with_code_formula": True,
+                "with_picture_classifier": True,
+                "with_rapidocr": True,
+            }
+        ]
+        assert backend.engine_progress == [True] * len(_ENGINE_REPOS)
+        assert downloader.are_models_cached() is True
+
+        assert downloader.download_if_needed(progress=True) is False
+        assert len(backend.download_calls) == 1
+
+    @pytest.mark.parametrize("failed_step", ["docling", "hub"])
+    def test_retries_with_exponential_backoff_then_succeeds(
+        self, backend: FakeBackend, failed_step: str
+    ) -> None:
+        errors = [ConnectionError("Network error"), ConnectionError("Network error")]
+        if failed_step == "docling":
+            backend.failures.extend(errors)
+        else:
+            backend.hub_failures.extend(errors)
+
+        assert DoclingModelDownloader().download_if_needed(progress=False) is True
+
+        assert backend.sleeps == [1, 2]
+        assert DoclingModelDownloader().are_models_cached() is True
+
+    def test_exhausted_retries_clean_docling_cache_but_keep_hub_data(
+        self, backend: FakeBackend
+    ) -> None:
+        backend.failures.extend(ConnectionError("Network error") for _ in range(3))
+        unrelated = backend.hub / "models--someone--else"
+        unrelated.mkdir(parents=True)
+        (unrelated / "weights.bin").write_bytes(b"keep")
+        stale_models = backend.cache_root / "models"
+        stale_models.mkdir(parents=True)
+        (stale_models / "partial.bin").write_bytes(b"partial")
+
+        with pytest.raises(ModelError) as exc_info:
+            DoclingModelDownloader().download_if_needed(progress=True)
+
         assert "Failed to download ML models after 3 attempts" in str(exc_info.value)
         assert "Check your internet connection" in str(exc_info.value)
-        assert mock_download.call_count == 3
-        assert mock_sleep.call_count == 2
+        assert len(backend.download_calls) == 3
+        assert backend.sleeps == [1, 2]
+        assert not stale_models.exists()
+        assert (unrelated / "weights.bin").read_bytes() == b"keep"
 
-    @patch("nest.adapters.docling_downloader.time.sleep")
-    def test_download_exponential_backoff(self, mock_sleep: MagicMock, tmp_path: Path) -> None:
-        """Test exponential backoff between retries."""
-        downloader = DoclingModelDownloader()
-        mock_download = MagicMock(
-            side_effect=[
-                ConnectionError("Network error"),
-                ConnectionError("Network error"),
-                None,
-            ]
-        )
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=_mock_engine_downloads()),
-        ):
-            downloader.download_if_needed(progress=True)
-        assert mock_sleep.call_args_list[0][0][0] == 1  # 2^0
-        assert mock_sleep.call_args_list[1][0][0] == 2  # 2^1
+    def test_insufficient_disk_space_fails_before_downloading(self, backend: FakeBackend) -> None:
+        backend.free_bytes = 1024**3
 
-    @patch("nest.adapters.docling_downloader.shutil.disk_usage")
-    def test_download_raises_error_on_insufficient_disk_space(
-        self, mock_disk_usage: MagicMock, tmp_path: Path
-    ) -> None:
-        """Test ModelError raised when insufficient disk space available."""
-        downloader = DoclingModelDownloader()
-        mock_usage = MagicMock()
-        mock_usage.free = 1024 * 1024 * 1024  # 1GB in bytes
-        mock_disk_usage.return_value = mock_usage
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            with pytest.raises(ModelError) as exc_info:
-                downloader.download_if_needed(progress=True)
+        with pytest.raises(ModelError) as exc_info:
+            DoclingModelDownloader().download_if_needed(progress=True)
+
         assert "Insufficient disk space" in str(exc_info.value)
         assert "3000MB required" in str(exc_info.value)
+        assert backend.download_calls == []
 
 
-class TestEngineModelHubCache:
-    """Tests for the HuggingFace hub cache warming (docling >= 2.118).
-
-    docling's inference engines load the layout, picture-classifier and
-    TableFormer models from the HuggingFace hub cache, so the downloader
-    must warm that cache too, not only ~/.cache/docling.
-    """
-
-    def test_are_models_cached_false_when_engine_hub_folder_missing(self, tmp_path: Path) -> None:
-        """A warm docling cache alone is no longer enough."""
+class TestCacheMetrics:
+    def test_missing_empty_and_populated_cache(self, backend: FakeBackend) -> None:
         downloader = DoclingModelDownloader()
-        hub_path = tmp_path / "hub"
-        _seed_docling_cache(tmp_path)
-        _seed_hub_cache(hub_path, repos=_ENGINE_REPOS[:2])
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_HF_HUB_CACHE_TARGET, return_value=hub_path),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=_mock_engine_downloads()),
-        ):
-            result = downloader.are_models_cached()
-        assert result is False
+        models = backend.cache_root / "models"
+        assert downloader.get_cache_path() == models
+        assert (downloader.get_cache_status(), downloader.get_cache_size()) == ("not_created", 0)
 
-    def test_download_if_needed_warms_engine_model_hub_cache(self, tmp_path: Path) -> None:
-        """Downloading warms the hub cache for every engine-loaded model."""
-        downloader = DoclingModelDownloader()
-        mock_download = MagicMock()
-        engine_downloads = _mock_engine_downloads()
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=engine_downloads),
-        ):
-            result = downloader.download_if_needed(progress=True)
-        assert result is True
-        for engine_download in engine_downloads.values():
-            engine_download.assert_called_once_with(True)
+        (models / "subdir").mkdir(parents=True)
+        assert (downloader.get_cache_status(), downloader.get_cache_size()) == ("empty", 0)
 
-    @patch("nest.adapters.docling_downloader.time.sleep")
-    def test_download_retries_when_hub_cache_warm_fails(
-        self, mock_sleep: MagicMock, tmp_path: Path
-    ) -> None:
-        """Hub cache warm failures retry like the docling cache download."""
-        downloader = DoclingModelDownloader()
-        mock_download = MagicMock()
-        flaky = MagicMock(
-            side_effect=[
-                ConnectionError("Network error"),
-                ConnectionError("Network error"),
-                None,
-            ]
-        )
-        engine_downloads = _mock_engine_downloads()
-        engine_downloads[_ENGINE_REPOS[1]] = flaky
-        with (
-            patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)),
-            patch(_DOWNLOAD_TARGET, return_value=mock_download),
-            patch(_ENGINE_DOWNLOADS_TARGET, return_value=engine_downloads),
-        ):
-            result = downloader.download_if_needed(progress=True)
-        assert result is True
-        assert flaky.call_count == 3
-        assert mock_download.call_count == 3
-        assert mock_sleep.call_count == 2
-
-
-class TestGetCacheSize:
-    """Tests for get_cache_size() method."""
-
-    def test_get_cache_size_with_files(self, tmp_path: Path) -> None:
-        """Test cache size calculation with files in cache."""
-        downloader = DoclingModelDownloader()
-        cache_dir = tmp_path / "models"
-        cache_dir.mkdir(parents=True)
-        (cache_dir / "model1.bin").write_bytes(b"x" * 1000)
-        (cache_dir / "model2.bin").write_bytes(b"y" * 2000)
-        subdir = cache_dir / "subfolder"
-        subdir.mkdir()
-        (subdir / "model3.bin").write_bytes(b"z" * 500)
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            size = downloader.get_cache_size()
-        assert size == 3500
-
-    def test_get_cache_size_empty_directory(self, tmp_path: Path) -> None:
-        """Test cache size returns 0 for empty directory."""
-        downloader = DoclingModelDownloader()
-        cache_dir = tmp_path / "models"
-        cache_dir.mkdir(parents=True)
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            size = downloader.get_cache_size()
-        assert size == 0
-
-    def test_get_cache_size_nonexistent_directory(self, tmp_path: Path) -> None:
-        """Test cache size returns 0 when cache does not exist."""
-        downloader = DoclingModelDownloader()
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            size = downloader.get_cache_size()
-        assert size == 0
-
-
-class TestGetCacheStatus:
-    """Tests for get_cache_status() method."""
-
-    def test_get_cache_status_not_created(self, tmp_path: Path) -> None:
-        """Test cache status when directory does not exist."""
-        downloader = DoclingModelDownloader()
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            status = downloader.get_cache_status()
-        assert status == "not_created"
-
-    def test_get_cache_status_empty(self, tmp_path: Path) -> None:
-        """Test cache status when directory is empty."""
-        downloader = DoclingModelDownloader()
-        cache_dir = tmp_path / "models"
-        cache_dir.mkdir(parents=True)
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            status = downloader.get_cache_status()
-        assert status == "empty"
-
-    def test_get_cache_status_exists(self, tmp_path: Path) -> None:
-        """Test cache status when directory has files."""
-        downloader = DoclingModelDownloader()
-        cache_dir = tmp_path / "models"
-        cache_dir.mkdir(parents=True)
-        (cache_dir / "model.bin").write_bytes(b"content")
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            status = downloader.get_cache_status()
-        assert status == "exists"
-
-    def test_get_cache_status_with_only_subdirectories(self, tmp_path: Path) -> None:
-        """Test cache status treats empty subdirectories as empty."""
-        downloader = DoclingModelDownloader()
-        cache_dir = tmp_path / "models"
-        cache_dir.mkdir(parents=True)
-        (cache_dir / "subdir").mkdir()
-        with patch(_SETTINGS_TARGET, return_value=_mock_settings(tmp_path)):
-            status = downloader.get_cache_status()
-        assert status == "empty"
+        (models / "model1.bin").write_bytes(b"x" * 1000)
+        (models / "subdir" / "model2.bin").write_bytes(b"y" * 500)
+        assert (downloader.get_cache_status(), downloader.get_cache_size()) == ("exists", 1500)
