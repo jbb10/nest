@@ -147,3 +147,13 @@ class TestDoclingProcessorConvert:
         converted = DoclingProcessor(enable_classification=True).convert(source)
 
         assert "Hello convert" in converted.document.export_to_markdown()
+
+    def test_process_with_classification_writes_markdown(self, tmp_path: Path) -> None:
+        source = tmp_path / "doc.html"
+        source.write_text("<html><body><p>Hello classified</p></body></html>", encoding="utf-8")
+        output = tmp_path / "doc.md"
+
+        result = DoclingProcessor(enable_classification=True).process(source, output)
+
+        assert result.status == "success", result.error
+        assert "Hello classified" in output.read_text(encoding="utf-8")

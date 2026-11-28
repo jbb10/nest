@@ -201,3 +201,23 @@ class TestCacheMetrics:
         (models / "model1.bin").write_bytes(b"x" * 1000)
         (models / "subdir" / "model2.bin").write_bytes(b"y" * 500)
         assert (downloader.get_cache_status(), downloader.get_cache_size()) == ("exists", 1500)
+
+
+class TestInstalledDoclingContract:
+    """The lazy imports resolve against the installed docling and hub cache layout."""
+
+    def test_engine_downloads_cover_the_hub_folders_checked_for_cache_warmth(self) -> None:
+        from nest.adapters.docling_downloader import (
+            _get_docling_settings,  # pyright: ignore[reportPrivateUsage]
+            _get_download_models,  # pyright: ignore[reportPrivateUsage]
+            _get_engine_model_downloads,  # pyright: ignore[reportPrivateUsage]
+            _get_hf_hub_cache_dir,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        downloads = _get_engine_model_downloads()
+
+        assert set(downloads) >= set(_ENGINE_REPOS[:2])
+        assert all(callable(download) for download in downloads.values())
+        assert callable(_get_download_models())
+        assert _get_docling_settings().cache_dir.is_absolute()
+        assert _get_hf_hub_cache_dir().is_absolute()
