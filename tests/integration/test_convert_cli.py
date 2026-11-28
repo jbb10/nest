@@ -104,3 +104,21 @@ def test_conversion_inside_a_project_leaves_manifest_and_context_untouched(
     assert (tmp_path / "out" / "todo.txt").read_bytes() == b"todo\n"
     assert manifest.read_bytes() == manifest_before
     assert list((tmp_path / "_nest_context").iterdir()) == []
+
+
+def test_existing_output_is_kept_until_force_replaces_it(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    out = tmp_path / "out"
+    (docs / "notes.txt").write_bytes(b"first\n")
+    first = runner.invoke(app, ["convert", str(docs), "--output", str(out)])
+    (docs / "notes.txt").write_bytes(b"second\n")
+
+    kept = runner.invoke(app, ["convert", str(docs), "--output", str(out)])
+    kept_bytes = (out / "notes.txt").read_bytes()
+    forced = runner.invoke(app, ["convert", str(docs), "--output", str(out), "--force"])
+
+    assert first.exit_code == kept.exit_code == forced.exit_code == 0
+    assert "Outputs already present: 1" in kept.output
+    assert kept_bytes == b"first\n"
+    assert (out / "notes.txt").read_bytes() == b"second\n"
