@@ -1,739 +1,255 @@
-"""Unit tests for update CLI command."""
+"""`nest update` through the real parser, user config and project files.
 
-from datetime import UTC
+Only tag lookup and the installer are substituted, at the composition root. The
+user configuration directory is redirected by ``tests/conftest.py`` and the project
+passed with ``--dir`` is distinct from the working directory.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
-import typer
-from rich.console import Console  # noqa: F401
+from typer.testing import CliRunner
 
-from nest.cli.update_cmd import (
-    _display_versions,
-    _ensure_config,
-    _handle_agent_migration,
-    _prompt_for_version,
-    _run_update,
-    create_migration_service,
-    create_update_service,
-    update_command,
+from nest.adapters.manifest import ManifestAdapter
+from nest.adapters.user_config import UserConfigAdapter
+from nest.cli import update_cmd
+from nest.cli.main import app
+from nest.core.models import InstallConfig, UserConfig
+
+runner = CliRunner()
+SOURCE = "git+https://github.com/jbb10/nest"
+
+
+class FakeRemote:
+    """Stands in for the Git remote and for the `uv tool install` subprocess."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tags: list[str] = ["v0.9.0", "v1.0.0", "v2.0.0"]
+        self.tag_error: Exception | None = None
+        self.install_error: Exception | None = None
+        self.listed: list[str] = []
+        self.installs: list[list[str]] = []
+        remote = self
+
+        class Git:
+            def list_tags(self, remote_url: str) -> list[str]:
+                remote.listed.append(remote_url)
+                if remote.tag_error is not None:
+                    raise remote.tag_error
+                return remote.tags
+
+        class Runner:
+            def run(
+                self, args: list[str], *, timeout: int | None = None
+            ) -> subprocess.CompletedProcess[str]:
+                remote.installs.append(args)
+                if remote.install_error is not None:
+                    raise remote.install_error
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+        monkeypatch.setattr(update_cmd, "GitClientAdapter", Git)
+        monkeypatch.setattr(update_cmd, "SubprocessRunnerAdapter", Runner)
+
+
+@pytest.fixture
+def remote(monkeypatch: pytest.MonkeyPatch) -> FakeRemote:
+    UserConfigAdapter().save(
+        UserConfig(
+            install=InstallConfig(
+                source=SOURCE,
+                installed_version="1.0.0",
+                installed_at=datetime(2024, 1, 1, tzinfo=UTC),
+            )
+        )
+    )
+    return FakeRemote(monkeypatch)
+
+
+def _installed_version() -> str:
+    config = UserConfigAdapter().load()
+    assert config is not None
+    return config.install.installed_version
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """A project outside the working directory, with a manifest and no agent files."""
+    root = tmp_path / "project"
+    root.mkdir()
+    ManifestAdapter().create(root)
+    return root
+
+
+@pytest.mark.parametrize(
+    ("installed", "exit_code", "message"),
+    [("1.0.0", 1, None), ("2.0.0", 0, "Already up to date")],
+    ids=["outdated", "current"],
 )
-from nest.core.exceptions import ConfigError
-from nest.core.models import (
-    AgentMigrationCheckResult,
-    AgentMigrationResult,
-    UpdateCheckResult,
-    UpdateResult,
-    UserConfig,
-)
-from nest.services.agent_migration_service import AgentMigrationService
-from nest.services.update_service import UpdateService
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _make_config() -> UserConfig:
-    """Create a minimal UserConfig for testing."""
-    from datetime import datetime
-
-    from nest.core.models import InstallConfig
-
-    return UserConfig(
-        install=InstallConfig(
-            source="git+https://github.com/jbb10/nest",
-            installed_version="1.0.0",
-            installed_at=datetime.now(tz=UTC),
+def test_check_reports_availability_through_exit_status_without_installing(
+    remote: FakeRemote, installed: str, exit_code: int, message: str | None
+) -> None:
+    config = UserConfigAdapter().load()
+    assert config is not None
+    UserConfigAdapter().save(
+        config.model_copy(
+            update={"install": config.install.model_copy(update={"installed_version": installed})}
         )
     )
 
+    result = runner.invoke(app, ["update", "--check"])
 
-def _make_check_result(
-    current: str = "1.0.0",
-    latest: str | None = "2.0.0",
-    update_available: bool = True,
-    versions: list[tuple[str, str]] | None = None,
-) -> UpdateCheckResult:
-    """Create an UpdateCheckResult for testing."""
-    if versions is None:
-        versions = [
-            ("2.0.0", "(latest)"),
-            ("1.0.0", "(installed)"),
-            ("0.9.0", ""),
-        ]
-    return UpdateCheckResult(
-        current_version=current,
-        latest_version=latest,
-        annotated_versions=versions,
-        update_available=update_available,
-        source="git+https://github.com/jbb10/nest",
-    )
-
-
-def _make_no_color_console() -> Console:
-    """Create a console with no color for testing."""
-    return Console(force_terminal=False, color_system=None, width=120)
-
-
-# ---------------------------------------------------------------------------
-# _ensure_config tests (Task 3.2, 3.3)
-# ---------------------------------------------------------------------------
-
-
-class TestEnsureConfig:
-    """Tests for _ensure_config helper."""
-
-    def test_returns_existing_config(self) -> None:
-        """Existing config is returned without creating default."""
-        adapter = MagicMock()
-        existing = _make_config()
-        adapter.load.return_value = existing
-
-        result = _ensure_config(adapter)
-
-        assert result is existing
-        adapter.save.assert_not_called()
-
-    @patch("nest.cli.update_cmd.create_default_config")
-    def test_creates_default_when_none(self, mock_create: MagicMock) -> None:
-        """Default config created and saved when load returns None."""
-        adapter = MagicMock()
-        adapter.load.return_value = None
-        default_config = _make_config()
-        mock_create.return_value = default_config
-
-        result = _ensure_config(adapter)
-
-        assert result is default_config
-        adapter.save.assert_called_once_with(default_config)
-
-
-# ---------------------------------------------------------------------------
-# _display_versions tests (Task 3.4)
-# ---------------------------------------------------------------------------
-
-
-class TestDisplayVersions:
-    """Tests for _display_versions helper."""
-
-    def test_renders_version_list(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Version list shows current, latest, and all versions."""
-        console = _make_no_color_console()
-        check_result = _make_check_result()
-
-        _display_versions(check_result, console)
-        output = capsys.readouterr().out
-
-        assert "Current version:" in output
-        assert "1.0.0" in output
-        assert "Latest version:" in output
-        assert "2.0.0" in output
-        assert "Available versions:" in output
-        assert "(latest)" in output
-        assert "(installed)" in output
-
-    def test_renders_empty_versions(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Empty version list still renders headers."""
-        console = _make_no_color_console()
-        check_result = _make_check_result(
-            latest=None,
-            update_available=False,
-            versions=[],
-        )
-
-        _display_versions(check_result, console)
-        output = capsys.readouterr().out
-
-        assert "Current version:" in output
-        assert "Available versions:" in output
-
-
-# ---------------------------------------------------------------------------
-# update_command tests — --check flag (Task 3.5, 3.6)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdateCheckFlag:
-    """Tests for --check flag behavior."""
-
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_check_up_to_date_exits_0(
-        self, mock_create_update: MagicMock, mock_create_migration: MagicMock
-    ) -> None:
-        """--check with up-to-date version exits 0."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result(
-            current="2.0.0",
-            latest="2.0.0",
-            update_available=False,
-            versions=[("2.0.0", "(installed) (latest)")],
-        )
-        mock_create_update.return_value = (mock_service, mock_adapter)
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=True, target_dir=None)
-
-        assert exc_info.value.exit_code == 0
-
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_check_update_available_exits_1(
-        self, mock_create_update: MagicMock, mock_create_migration: MagicMock
-    ) -> None:
-        """--check with update available exits 1."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result()
-        mock_create_update.return_value = (mock_service, mock_adapter)
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=True, target_dir=None)
-
-        assert exc_info.value.exit_code == 1
-
-
-# ---------------------------------------------------------------------------
-# update_command tests — already up-to-date (Task 3.7)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdateAlreadyUpToDate:
-    """Tests for already-up-to-date scenario."""
-
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_already_up_to_date_shows_success(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Already up-to-date shows success message and exits 0."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result(
-            current="2.0.0",
-            latest="2.0.0",
-            update_available=False,
-            versions=[("2.0.0", "(installed) (latest)")],
-        )
-        mock_create_update.return_value = (mock_service, mock_adapter)
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=False, target_dir=None)
-
-        assert exc_info.value.exit_code == 0
-        output = capsys.readouterr().out
-        assert "Already up to date" in output
-
-
-# ---------------------------------------------------------------------------
-# update_command tests — network error (Task 3.8)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdateNetworkError:
-    """Tests for network error during version discovery."""
-
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_network_error_shows_what_why_action(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """ConfigError displays What → Why → Action and exits 1."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.side_effect = ConfigError("network timeout")
-        mock_create_update.return_value = (mock_service, mock_adapter)
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=False, target_dir=None)
-
-        assert exc_info.value.exit_code == 1
-        output = capsys.readouterr().out
-        assert "Cannot check for updates" in output
-
-
-# ---------------------------------------------------------------------------
-# update_command tests — no versions found (Task 3.9)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdateNoVersions:
-    """Tests for no versions found scenario."""
-
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_no_versions_shows_info(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Empty version list shows info message and exits 0."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result(
-            latest=None,
-            update_available=False,
-            versions=[],
-        )
-        mock_create_update.return_value = (mock_service, mock_adapter)
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=False, target_dir=None)
-
-        assert exc_info.value.exit_code == 0
-        output = capsys.readouterr().out
-        assert "No releases found" in output
-
-
-# ---------------------------------------------------------------------------
-# Successful update (Task 3.10)
-# ---------------------------------------------------------------------------
-
-
-class TestSuccessfulUpdate:
-    """Tests for successful update flow."""
-
-    @patch("nest.cli.update_cmd._handle_agent_migration")
-    @patch("nest.cli.update_cmd.Prompt")
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_successful_update_shows_success(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        mock_prompt: MagicMock,
-        mock_handle_migration: MagicMock,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Successful update displays spinner and success message."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result()
-        mock_service.execute_update.return_value = UpdateResult(
-            success=True, version="2.0.0", previous_version="1.0.0"
-        )
-        mock_create_update.return_value = (mock_service, mock_adapter)
-        mock_prompt.ask.return_value = "Y"
-
-        update_command(check=False, target_dir=None)
-
-        mock_service.execute_update.assert_called_once()
-        output = capsys.readouterr().out
-        assert "Updated to version 2.0.0" in output
-        assert "CHANGELOG.md" in output
-
-
-# ---------------------------------------------------------------------------
-# Update failure (Task 3.11)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdateFailure:
-    """Tests for update failure scenario."""
-
-    @patch("nest.cli.update_cmd.Prompt")
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_update_failure_shows_error(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        mock_prompt: MagicMock,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Failed update displays What → Why → Action and exits 1."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result()
-        mock_service.execute_update.return_value = UpdateResult(
-            success=False,
-            version="2.0.0",
-            previous_version="1.0.0",
-            error="uv tool install returned exit code 1",
-        )
-        mock_create_update.return_value = (mock_service, mock_adapter)
-        mock_prompt.ask.return_value = "Y"
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=False, target_dir=None)
-
-        assert exc_info.value.exit_code == 1
-        output = capsys.readouterr().out
-        assert "Update failed" in output
-        assert "uv tool install returned exit code 1" in output
-
-
-# ---------------------------------------------------------------------------
-# User cancellation (Task 3.12)
-# ---------------------------------------------------------------------------
-
-
-class TestUserCancellation:
-    """Tests for user cancellation scenario."""
-
-    @patch("nest.cli.update_cmd.Prompt")
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_user_cancellation_exits_cleanly(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        mock_prompt: MagicMock,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """User entering 'n' exits with code 0 and no update."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result()
-        mock_create_update.return_value = (mock_service, mock_adapter)
-        mock_prompt.ask.return_value = "n"
-
-        with pytest.raises(typer.Exit) as exc_info:
-            update_command(check=False, target_dir=None)
-
-        assert exc_info.value.exit_code == 0
-        mock_service.execute_update.assert_not_called()
-        output = capsys.readouterr().out
-        assert "Update cancelled" in output
-
-
-# ---------------------------------------------------------------------------
-# Agent migration prompt (Task 3.13)
-# ---------------------------------------------------------------------------
-
-
-class TestAgentMigrationPrompt:
-    """Tests for agent migration prompt after update."""
-
-    def test_migration_prompt_shown_when_needed(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Migration prompt shown when check returns migration_needed=True."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=True,
-            message="Agent files need updating (1 outdated)",
-            outdated_files=["nest.agent.md"],
-        )
-        mock_service.execute_migration.return_value = AgentMigrationResult(
-            success=True, files_replaced=["nest.agent.md"]
-        )
-
-        with patch("nest.cli.update_cmd.Confirm") as mock_confirm:
-            mock_confirm.ask.return_value = True
-            _handle_agent_migration(mock_service, Path("/tmp/project"), console)
-
-        mock_service.execute_migration.assert_called_once_with(Path("/tmp/project"))
-        output = capsys.readouterr().out
-        assert "agent files updated" in output
-
-    def test_migration_declined_shows_info(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Declining migration shows info message."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=True,
-            message="Agent files need updating (1 outdated)",
-            outdated_files=["nest.agent.md"],
-        )
-
-        with patch("nest.cli.update_cmd.Confirm") as mock_confirm:
-            mock_confirm.ask.return_value = False
-            _handle_agent_migration(mock_service, Path("/tmp/project"), console)
-
-        mock_service.execute_migration.assert_not_called()
-        output = capsys.readouterr().out
-        assert "Keeping existing agent files" in output
-
-    def test_migration_up_to_date_no_prompt(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """No prompt when agent files are up to date (AC8)."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=False,
-            message="All agent files are up to date",
-        )
-
-        _handle_agent_migration(mock_service, Path("/tmp/project"), console)
-
-        output = capsys.readouterr().out
-        assert "All agent files are up to date" in output
-
-    def test_file_level_detail_shown(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """AC6: Replace/Create labels shown for individual files."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=True,
-            agent_file_missing=True,
-            message="Agent files need updating (1 outdated, 2 missing)",
-            outdated_files=["nest.agent.md"],
-            missing_files=["nest-master-researcher.agent.md", "nest-master-planner.agent.md"],
-        )
-        mock_service.execute_migration.return_value = AgentMigrationResult(
-            success=True,
-            files_replaced=["nest.agent.md"],
-            files_created=["nest-master-researcher.agent.md", "nest-master-planner.agent.md"],
-        )
-
-        with patch("nest.cli.update_cmd.Confirm") as mock_confirm:
-            mock_confirm.ask.return_value = True
-            _handle_agent_migration(mock_service, Path("/tmp/project"), console)
-
-        output = capsys.readouterr().out
-        assert "Replace  nest.agent.md" in output
-        assert "Create   nest-master-researcher.agent.md" in output
-        assert "Create   nest-master-planner.agent.md" in output
-        assert "3 agent files updated" in output
-
-
-# ---------------------------------------------------------------------------
-# Agent migration skipped (Task 3.14)
-# ---------------------------------------------------------------------------
-
-
-class TestAgentMigrationSkipped:
-    """Tests for agent migration silently skipped."""
-
-    def test_migration_skipped_silently(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """No output when migration is skipped (not a Nest project)."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=False,
-            skipped=True,
-            message="Not a Nest project",
-        )
-
-        _handle_agent_migration(mock_service, Path("/tmp/not-a-project"), console)
-
-        output = capsys.readouterr().out
-        assert output.strip() == ""
-
-
-# ---------------------------------------------------------------------------
-# Agent migration failure (Task 3.15)
-# ---------------------------------------------------------------------------
-
-
-class TestAgentMigrationFailure:
-    """Tests for agent migration failure handling."""
-
-    def test_migration_failure_shows_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Migration failure shows warning but doesn't raise."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=True,
-            message="Agent files need updating (1 outdated)",
-            outdated_files=["nest.agent.md"],
-        )
-        mock_service.execute_migration.return_value = AgentMigrationResult(
-            success=False, error="Permission denied"
-        )
-
-        with patch("nest.cli.update_cmd.Confirm") as mock_confirm:
-            mock_confirm.ask.return_value = True
-            _handle_agent_migration(mock_service, Path("/tmp/project"), console)
-
-        output = capsys.readouterr().out
-        assert "Agent file update failed" in output
-        assert "Permission denied" in output
-
-
-# ---------------------------------------------------------------------------
-# --dir flag (Task 3.16)
-# ---------------------------------------------------------------------------
-
-
-class TestDirFlag:
-    """Tests for --dir flag passing correct path."""
-
-    @patch("nest.cli.update_cmd._handle_agent_migration")
-    @patch("nest.cli.update_cmd.Prompt")
-    @patch("nest.cli.update_cmd.create_migration_service")
-    @patch("nest.cli.update_cmd.create_update_service")
-    def test_dir_flag_passes_path(
-        self,
-        mock_create_update: MagicMock,
-        mock_create_migration: MagicMock,
-        mock_prompt: MagicMock,
-        mock_handle_migration: MagicMock,
-    ) -> None:
-        """--dir flag passes the specified path to migration service."""
-        mock_service = MagicMock()
-        mock_adapter = MagicMock()
-        mock_adapter.load.return_value = _make_config()
-        mock_service.check_for_updates.return_value = _make_check_result()
-        mock_service.execute_update.return_value = UpdateResult(
-            success=True, version="2.0.0", previous_version="1.0.0"
-        )
-        mock_create_update.return_value = (mock_service, mock_adapter)
-        mock_prompt.ask.return_value = "Y"
-
-        custom_dir = Path("/custom/project")
-        update_command(check=False, target_dir=custom_dir)
-
-        mock_handle_migration.assert_called_once()
-        call_args = mock_handle_migration.call_args
-        assert call_args[0][1] == custom_dir
-
-
-# ---------------------------------------------------------------------------
-# Composition root (Task 3.17)
-# ---------------------------------------------------------------------------
-
-
-class TestCompositionRoot:
-    """Tests for composition root functions."""
-
-    def test_create_update_service_returns_tuple(self) -> None:
-        """create_update_service returns (UpdateService, UserConfigAdapter)."""
-        from nest.adapters.user_config import UserConfigAdapter as UCA
-
-        service, adapter = create_update_service()
-
-        assert isinstance(service, UpdateService)
-        assert isinstance(adapter, UCA)
-
-    def test_create_migration_service_returns_service(self) -> None:
-        """create_migration_service returns AgentMigrationService."""
-        service = create_migration_service()
-
-        assert isinstance(service, AgentMigrationService)
-
-
-# ---------------------------------------------------------------------------
-# _prompt_for_version tests
-# ---------------------------------------------------------------------------
-
-
-class TestPromptForVersion:
-    """Tests for version prompt handling."""
-
-    def test_y_returns_latest(self) -> None:
-        """Entering Y returns latest version."""
-        console = _make_no_color_console()
-        check_result = _make_check_result()
-
-        with patch("nest.cli.update_cmd.Prompt") as mock_prompt:
-            mock_prompt.ask.return_value = "Y"
-            result = _prompt_for_version(check_result, console)
-
-        assert result == "2.0.0"
-
-    def test_n_returns_none(self) -> None:
-        """Entering n returns None (cancellation)."""
-        console = _make_no_color_console()
-        check_result = _make_check_result()
-
-        with patch("nest.cli.update_cmd.Prompt") as mock_prompt:
-            mock_prompt.ask.return_value = "n"
-            result = _prompt_for_version(check_result, console)
-
-        assert result is None
-
-    def test_specific_version_returned(self) -> None:
-        """Entering a specific version returns it."""
-        console = _make_no_color_console()
-        check_result = _make_check_result()
-
-        with patch("nest.cli.update_cmd.Prompt") as mock_prompt:
-            mock_prompt.ask.return_value = "1.5.0"
-            result = _prompt_for_version(check_result, console)
-
-        assert result == "1.5.0"
-
-    def test_v_prefix_stripped(self) -> None:
-        """Entering v-prefixed version strips the v."""
-        console = _make_no_color_console()
-        check_result = _make_check_result()
-
-        with patch("nest.cli.update_cmd.Prompt") as mock_prompt:
-            mock_prompt.ask.return_value = "v1.5.0"
-            result = _prompt_for_version(check_result, console)
-
-        assert result == "1.5.0"
-
-
-# ---------------------------------------------------------------------------
-# _run_update tests
-# ---------------------------------------------------------------------------
-
-
-class TestRunUpdate:
-    """Tests for _run_update helper."""
-
-    def test_run_update_calls_service(self) -> None:
-        """_run_update passes correct args to service."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        expected_result = UpdateResult(success=True, version="2.0.0", previous_version="1.0.0")
-        mock_service.execute_update.return_value = expected_result
-        check_result = _make_check_result()
-
-        result = _run_update(mock_service, "2.0.0", check_result, console)
-
-        assert result is expected_result
-        mock_service.execute_update.assert_called_once_with(
-            "2.0.0",
-            ["2.0.0", "1.0.0", "0.9.0"],
-            "git+https://github.com/jbb10/nest",
-        )
-
-
-# ---------------------------------------------------------------------------
-# Agent migration — missing file creates it (AC7 variant)
-# ---------------------------------------------------------------------------
-
-
-class TestAgentMigrationMissingFile:
-    """Tests for agent migration when files are missing."""
-
-    def test_missing_agent_file_prompt(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Missing agent files shows create prompt."""
-        console = _make_no_color_console()
-        mock_service = MagicMock()
-        mock_service.check_migration_needed.return_value = AgentMigrationCheckResult(
-            migration_needed=True,
-            agent_file_missing=True,
-            message="Agent files need updating (4 missing)",
-            missing_files=[
-                "nest.agent.md",
-                "nest-master-researcher.agent.md",
-                "nest-master-synthesizer.agent.md",
-                "nest-master-planner.agent.md",
-            ],
-        )
-        mock_service.execute_migration.return_value = AgentMigrationResult(
-            success=True,
-            files_created=[
-                "nest.agent.md",
-                "nest-master-researcher.agent.md",
-                "nest-master-synthesizer.agent.md",
-                "nest-master-planner.agent.md",
-            ],
-        )
-
-        with patch("nest.cli.update_cmd.Confirm") as mock_confirm:
-            mock_confirm.ask.return_value = True
-            _handle_agent_migration(mock_service, Path("/tmp/project"), console)
-
-        output = capsys.readouterr().out
-        assert "4 agent files updated" in output
+    assert result.exit_code == exit_code, result.output
+    assert "2.0.0" in result.output
+    assert "(installed)" in result.output
+    if message:
+        assert message in result.output
+    assert remote.listed == [SOURCE]
+    assert remote.installs == []
+
+
+def test_update_without_releases_reports_development_version(remote: FakeRemote) -> None:
+    remote.tags = ["latest", "docs-update"]
+
+    result = runner.invoke(app, ["update"])
+
+    assert result.exit_code == 0, result.output
+    assert "No releases found" in result.output
+    assert remote.installs == []
+
+
+def test_update_reports_unreachable_remote_with_action(remote: FakeRemote) -> None:
+    from nest.core.exceptions import ConfigError
+
+    remote.tag_error = ConfigError("Cannot reach update server.")
+
+    result = runner.invoke(app, ["update"])
+
+    assert result.exit_code == 1
+    assert "Cannot check for updates" in result.output
+    assert "Action:" in result.output
+    assert remote.installs == []
+
+
+def test_declining_the_update_installs_nothing_and_keeps_config(remote: FakeRemote) -> None:
+    result = runner.invoke(app, ["update"], input="n\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Update cancelled" in result.output
+    assert remote.installs == []
+    assert _installed_version() == "1.0.0"
+
+
+def test_update_installs_latest_once_and_persists_config_then_migrates_the_target_project(
+    remote: FakeRemote, project: Path, tmp_path: Path
+) -> None:
+    legacy = project / ".nest_manifest.json"
+    legacy.write_text((project / ".nest" / "manifest.json").read_text(encoding="utf-8"))
+    (project / ".nest" / "manifest.json").unlink()
+
+    result = runner.invoke(app, ["update", "--dir", str(project)], input="\n")
+
+    assert result.exit_code == 0, result.output
+    assert remote.installs == [["uv", "tool", "install", "--force", f"{SOURCE}@v2.0.0"]]
+    assert "Updated to version 2.0.0" in result.output
+    assert _installed_version() == "2.0.0"
+    assert not legacy.exists()
+    assert (project / ".nest" / "manifest.json").is_file()
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name != "user-config") == [
+        "project"
+    ]
+
+
+@pytest.mark.parametrize("answer", ["1.0.0", "v0.9.0"], ids=["bare", "v-prefixed"])
+def test_update_installs_an_explicitly_chosen_version_without_v_prefix_doubling(
+    remote: FakeRemote, answer: str
+) -> None:
+    result = runner.invoke(app, ["update"], input=f"{answer}\n")
+
+    assert result.exit_code == 0, result.output
+    assert remote.installs[0][-1] == f"{SOURCE}@v{answer.lstrip('v')}"
+    assert _installed_version() == answer.lstrip("v")
+
+
+def test_update_to_unknown_version_fails_without_installing(remote: FakeRemote) -> None:
+    result = runner.invoke(app, ["update"], input="9.9.9\n")
+
+    assert result.exit_code == 1
+    assert "Update failed" in result.output
+    assert "9.9.9" in result.output
+    assert remote.installs == []
+    assert _installed_version() == "1.0.0"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.CalledProcessError(3, ["uv"]),
+        subprocess.TimeoutExpired(["uv"], 120),
+    ],
+    ids=["nonzero", "timeout"],
+)
+def test_failed_install_exits_nonzero_with_action_and_keeps_config(
+    remote: FakeRemote, failure: Exception
+) -> None:
+    remote.install_error = failure
+
+    result = runner.invoke(app, ["update"], input="\n")
+
+    assert result.exit_code == 1
+    assert "Update failed" in result.output
+    assert "uv --version" in result.output
+    assert len(remote.installs) == 1
+    assert _installed_version() == "1.0.0"
+
+
+def test_update_offers_to_create_missing_agent_files_and_creates_them_when_accepted(
+    remote: FakeRemote, project: Path
+) -> None:
+    result = runner.invoke(app, ["update", "--dir", str(project)], input="\ny\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Agent files need updating" in result.output
+    assert "Create" in result.output
+    agents = sorted((project / ".github" / "agents").iterdir())
+    assert agents
+    assert f"{len(agents)} agent files updated" in result.output
+
+
+def test_declining_agent_migration_leaves_project_unchanged(
+    remote: FakeRemote, project: Path
+) -> None:
+    result = runner.invoke(app, ["update", "--dir", str(project)], input="\nn\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Keeping existing agent files" in result.output
+    assert not (project / ".github").exists()
+
+
+def test_agent_migration_failure_warns_but_the_update_still_succeeds(
+    remote: FakeRemote, project: Path
+) -> None:
+    (project / ".github").write_text("a file where the agents directory belongs")
+
+    result = runner.invoke(app, ["update", "--dir", str(project)], input="\ny\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Updated to version 2.0.0" in result.output
+    assert "Agent file update failed" in result.output
+    assert _installed_version() == "2.0.0"
+
+
+def test_update_outside_a_nest_project_skips_migration_silently(
+    remote: FakeRemote, tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "plain"
+    elsewhere.mkdir()
+
+    result = runner.invoke(app, ["update", "--dir", str(elsewhere)], input="\n")
+
+    assert result.exit_code == 0, result.output
+    assert "agent" not in result.output.lower()
+    assert list(elsewhere.iterdir()) == []
