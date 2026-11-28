@@ -13,6 +13,7 @@ os.environ["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
 os.environ["NO_COLOR"] = "1"
 os.environ.setdefault("CI", "1")
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -20,6 +21,7 @@ import pytest
 
 from nest.adapters import user_config
 from nest.core.models import Manifest
+from support.loopback_llm import LoopbackLLMServer
 
 # Environment variable prefixes that configure an LLM provider or carry
 # credentials. Ordinary tests never inherit them from the developer's shell or CI.
@@ -44,6 +46,13 @@ def _isolated_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 def _isolated_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Run every test from its own temporary directory, never the repository checkout."""
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture
+def loopback_llm() -> Iterator[LoopbackLLMServer]:
+    """Validating OpenAI-style loopback server; fails the test on any rejected request."""
+    with LoopbackLLMServer() as server:
+        yield server
 
 
 class MockFileSystem:

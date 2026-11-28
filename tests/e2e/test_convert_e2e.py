@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from support.loopback_llm import DEFAULT_VISION_DESCRIPTION, LoopbackLLMServer
+
 from .conftest import run_cli, skip_without_docling
-from .test_image_description_e2e import CANNED_DESCRIPTION, MockVisionServer
 
 _FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -182,7 +183,7 @@ class TestConvertE2E:
         """Image descriptions land in the output markdown next to the original."""
         _copy_fixture("image_doc.pdf", fresh_temp_dir / "image_doc.pdf")
 
-        with MockVisionServer(response=CANNED_DESCRIPTION) as server:
+        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
             result = run_cli(
                 ["convert", "image_doc.pdf"],
                 cwd=fresh_temp_dir,
@@ -193,7 +194,7 @@ class TestConvertE2E:
         assert result.exit_code == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
         assert server.call_count > 0, "Expected the vision model to be called"
         content = (fresh_temp_dir / "image_doc.md").read_text()
-        assert CANNED_DESCRIPTION in content, (
+        assert DEFAULT_VISION_DESCRIPTION in content, (
             f"Expected canned description in output markdown.\nstdout: {result.stdout}"
         )
         assert "Images described:" in result.stdout
@@ -206,7 +207,7 @@ class TestConvertE2E:
             fixture = "image_doc.pdf" if number == 0 else "quarterly.pdf"
             _copy_fixture(fixture, fresh_temp_dir / f"report-{number}.pdf")
 
-        with MockVisionServer(response=CANNED_DESCRIPTION) as server:
+        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
             result = run_cli(
                 ["convert", "."],
                 cwd=fresh_temp_dir,
@@ -225,7 +226,7 @@ class TestConvertE2E:
         assert "Converted: 5" in result.stdout
         for number in range(5):
             assert (fresh_temp_dir / f"report-{number}.md").stat().st_size > 0
-        assert CANNED_DESCRIPTION in (fresh_temp_dir / "report-0.md").read_text()
+        assert DEFAULT_VISION_DESCRIPTION in (fresh_temp_dir / "report-0.md").read_text()
 
     @pytest.mark.parametrize("verbose", [False, True])
     def test_convert_no_llm_skips_image_descriptions(
@@ -237,7 +238,7 @@ class TestConvertE2E:
         args = ["convert", "image_doc.pdf", "--no-llm"]
         if verbose:
             args.append("--verbose")
-        with MockVisionServer(response=CANNED_DESCRIPTION) as server:
+        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
             result = run_cli(
                 args,
                 cwd=fresh_temp_dir,
@@ -258,7 +259,7 @@ class TestConvertE2E:
             ):
                 assert diagnostic not in output, output
         content = (fresh_temp_dir / "image_doc.md").read_text()
-        assert CANNED_DESCRIPTION not in content
+        assert DEFAULT_VISION_DESCRIPTION not in content
         assert "disabled (--no-llm)" in result.stdout
 
 
@@ -273,7 +274,7 @@ class TestConvertLLMOnlyE2E:
         _copy_fixture("notes.png", fresh_temp_dir / "notes.png")
         transcript = "# Notes\n\n| Metric | Value |\n| --- | --- |\n| Growth | 69% |"
 
-        with MockVisionServer(response=transcript) as server:
+        with LoopbackLLMServer(vision_reply=transcript) as server:
             result = run_cli(
                 ["convert", "notes.png", "--llm-only"],
                 cwd=fresh_temp_dir,
@@ -290,7 +291,7 @@ class TestConvertLLMOnlyE2E:
         """A page the model reports as unreadable fails the document and writes nothing."""
         _copy_fixture("notes.png", fresh_temp_dir / "notes.png")
 
-        with MockVisionServer(response="NEST_UNREADABLE_PAGE") as server:
+        with LoopbackLLMServer(vision_reply="NEST_UNREADABLE_PAGE") as server:
             result = run_cli(
                 ["convert", "notes.png", "--llm-only"],
                 cwd=fresh_temp_dir,

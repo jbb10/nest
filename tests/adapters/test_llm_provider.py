@@ -1,106 +1,254 @@
-"""Tests for LLM provider adapter and factory.
+"""LLM provider adapters, exercised through the real ``openai`` SDK.
 
-Tests the OpenAIAdapter, create_llm_provider() factory,
-and protocol compliance.
+A validating loopback server (``tests/support/loopback_llm.py``) stands in for the
+remote provider. It rejects wrong routes, models, auth and malformed payloads, so
+a passing call proves the wire request was well formed.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
-from unittest.mock import MagicMock, patch
+from io import BytesIO
+from typing import Any
 
 import pytest
+from PIL import Image
 
 from nest.adapters.llm_provider import (
     DEFAULT_AZURE_API_VERSION,
     DEFAULT_ENDPOINT,
-    LLM_REQUEST_TIMEOUT,
     AzureOpenAIAdapter,
     AzureOpenAIVisionAdapter,
+    LLMConfig,
     OpenAIAdapter,
     OpenAIVisionAdapter,
-    _is_azure_endpoint,
     create_llm_provider,
     create_vision_provider,
     legacy_llm_env_vars,
     resolve_llm_config,
 )
-from nest.adapters.protocols import LLMProviderProtocol, VisionLLMProviderProtocol
 from nest.core.models import LLMCompletionResult
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _make_mock_response(
-    content: str | None = "Hello from LLM",
-    prompt_tokens: int = 10,
-    completion_tokens: int = 5,
-    *,
-    empty_choices: bool = False,
-    none_usage: bool = False,
-) -> MagicMock:
-    """Build a mock openai ChatCompletion response."""
-    response = MagicMock()
-
-    if empty_choices:
-        response.choices = []
-        return response
-
-    message = MagicMock()
-    message.content = content
-    choice = MagicMock()
-    choice.message = message
-    response.choices = [choice]
-
-    if none_usage:
-        response.usage = None
-    else:
-        usage = MagicMock()
-        usage.prompt_tokens = prompt_tokens
-        usage.completion_tokens = completion_tokens
-        response.usage = usage
-
-    return response
-
-
-_LLM_ENV_VARS = (
-    "NEST_LLM_API_KEY",
-    "NEST_API_KEY",
-    "NEST_LLM_ENDPOINT",
-    "NEST_BASE_URL",
-    "NEST_LLM_MODEL",
-    "NEST_TEXT_MODEL",
-    "NEST_LLM_VISION_MODEL",
-    "NEST_VISION_MODEL",
-    "NEST_AI_API_KEY",
-    "NEST_AI_ENDPOINT",
-    "NEST_AI_MODEL",
-    "NEST_AI_VISION_MODEL",
+from support.loopback_llm import (
+    API_KEY,
+    AZURE_API_VERSION,
+    TEXT_MODEL,
+    USAGE_BY_KIND,
+    VISION_MODEL,
+    LoopbackLLMServer,
 )
+
+# Mirrors the vision model the loopback server expects for each request.
+_PNG = BytesIO()
+Image.new("RGB", (8, 8), "navy").save(_PNG, format="PNG")
+IMAGE_BYTES = _PNG.getvalue()
+IMAGE_B64 = base64.b64encode(IMAGE_BYTES).decode("ascii")
+IMAGE_SHA256 = hashlib.sha256(IMAGE_BYTES).hexdigest()
+
+AZURE_HOST_ENDPOINT = "https://myorg.openai.azure.com"
+
+
+def _use_loopback(monkeypatch: pytest.MonkeyPatch, server: LoopbackLLMServer) -> None:
+    for name, value in server.env_vars().items():
+        monkeypatch.setenv(name, value)
+
+
+class _Call:
+    """One adapter call, so every behavior runs against all four adapters."""
+
+    def __init__(self, label: str, flavor: str, kind: str) -> None:
+        self.label = label
+        self.flavor = flavor
+        self.kind = kind
+
+    def __repr__(self) -> str:
+        return self.label
+
+    def adapter(self, server: LoopbackLLMServer, *, api_key: str = API_KEY) -> Any:
+        if self.flavor == "openai":
+            cls = OpenAIAdapter if self.kind == "text" else OpenAIVisionAdapter
+            model = TEXT_MODEL if self.kind == "text" else VISION_MODEL
+            return cls(api_key=api_key, endpoint=server.base_url, model=model)
+        cls = AzureOpenAIAdapter if self.kind == "text" else AzureOpenAIVisionAdapter
+        model = TEXT_MODEL if self.kind == "text" else VISION_MODEL
+        return cls(
+            api_key=api_key,
+            endpoint=server.azure_endpoint,
+            deployment=model,
+            api_version=AZURE_API_VERSION,
+        )
+
+    def invoke(self, adapter: Any) -> LLMCompletionResult | None:
+        if self.kind == "text":
+            return adapter.complete("You are a summarizer.", "Summarize: alpha")
+        return adapter.complete_with_image("Describe this", IMAGE_B64, "image/png")
+
+
+CALLS = [
+    _Call("openai-text", "openai", "text"),
+    _Call("openai-vision", "openai", "vision"),
+    _Call("azure-text", "azure", "text"),
+    _Call("azure-vision", "azure", "vision"),
+]
+
+
+def _server_for(call: _Call, **kwargs: Any) -> LoopbackLLMServer:
+    return LoopbackLLMServer(flavor=call.flavor, **kwargs)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Wire behavior of all four adapters
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("call", CALLS, ids=repr)
+class TestAdapterWireBehavior:
+    def test_returns_text_and_usage_from_a_valid_request(self, call: _Call) -> None:
+        with _server_for(call, text_reply="Generated text", vision_reply="A dog in a park") as s:
+            result = call.invoke(call.adapter(s))
+
+            expected_text = "Generated text" if call.kind == "text" else "A dog in a park"
+            prompt_tokens, completion_tokens = USAGE_BY_KIND[call.kind]  # type: ignore[index]
+            assert result == LLMCompletionResult(
+                text=expected_text, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+            )
+            [request] = s.requests
+            assert request.kind == call.kind
+            if call.kind == "text":
+                assert request.system_prompt == "You are a summarizer."
+                assert request.user_text == "Summarize: alpha"
+            else:
+                assert request.user_text == "Describe this"
+                assert request.image_sha256 == IMAGE_SHA256
+                assert request.image_mime == "image/png"
+
+    @pytest.mark.parametrize(
+        ("fault", "log_fragment"),
+        [("empty_choices", "empty choices"), ("null_content", "None content")],
+    )
+    def test_unusable_response_returns_none_and_logs(
+        self, call: _Call, fault: str, log_fragment: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with _server_for(call) as s:
+            s.fault = fault  # type: ignore[assignment]
+            with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
+                result = call.invoke(call.adapter(s))
+
+        assert result is None
+        assert log_fragment in caplog.text
+
+    def test_missing_usage_counts_zero_tokens(self, call: _Call) -> None:
+        with _server_for(call) as s:
+            s.fault = "no_usage"
+            result = call.invoke(call.adapter(s))
+
+        assert result is not None
+        assert (result.prompt_tokens, result.completion_tokens) == (0, 0)
+        assert result.text
+
+    def test_rejected_key_returns_none_without_leaking_the_key(
+        self, call: _Call, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "wrong-secret-key"
+        with _server_for(call) as s:
+            with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
+                result = call.invoke(call.adapter(s, api_key=secret))
+            errors = s.take_errors()
+
+        assert result is None
+        assert "call failed" in caplog.text
+        assert secret not in caplog.text
+        assert any("401" in error for error in errors)
+
+    def test_malformed_response_body_returns_none(self, call: _Call) -> None:
+        with _server_for(call) as s:
+            s.fault = "bad_json"
+            assert call.invoke(call.adapter(s)) is None
+
+
+def test_unreachable_endpoint_returns_none_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    with LoopbackLLMServer() as server:
+        adapter = OpenAIAdapter(api_key=API_KEY, endpoint=server.base_url, model=TEXT_MODEL)
+    # The server is closed: the connection is refused.
+    adapter._client.max_retries = 0  # type: ignore[attr-defined]  # keep the failure fast
+
+    with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
+        assert adapter.complete("system", "user") is None
+
+    assert "LLM call failed" in caplog.text
+
+
+def test_vision_request_sends_the_given_mime_type() -> None:
+    with LoopbackLLMServer() as server:
+        adapter = OpenAIVisionAdapter(api_key=API_KEY, endpoint=server.base_url, model=VISION_MODEL)
+        adapter.complete_with_image("Describe", IMAGE_B64, "image/webp")
+        adapter.complete_with_image("Describe", IMAGE_B64)
+
+        assert [r.image_mime for r in server.requests] == ["image/webp", "image/png"]
+
+
+def test_validating_server_rejects_a_vision_request_without_an_image(
+    loopback_llm: LoopbackLLMServer,
+) -> None:
+    """Guards the helper: a text-only call on the vision path must not be accepted."""
+    adapter = OpenAIVisionAdapter(
+        api_key=API_KEY, endpoint=loopback_llm.base_url, model=VISION_MODEL
+    )
+
+    assert adapter.complete_with_image("Describe", "not-base64-image-bytes!") is None
+
+    assert loopback_llm.requests == []
+    assert any("image" in error for error in loopback_llm.take_errors())
+
+
+def test_validating_server_rejects_the_wrong_model(loopback_llm: LoopbackLLMServer) -> None:
+    adapter = OpenAIAdapter(api_key=API_KEY, endpoint=loopback_llm.base_url, model="other")
+
+    assert adapter.complete("system", "user") is None
+
+    assert any("model" in error for error in loopback_llm.take_errors())
+
+
+def test_azure_adapters_use_the_deployment_route_api_version_and_key_header() -> None:
+    with LoopbackLLMServer(flavor="azure") as server:
+        adapter = AzureOpenAIAdapter(
+            api_key=API_KEY,
+            endpoint=server.azure_endpoint,
+            deployment=TEXT_MODEL,
+            api_version=AZURE_API_VERSION,
+        )
+        assert adapter.complete("system", "user") is not None
+        assert adapter.model_name == TEXT_MODEL
+
+        wrong_version = AzureOpenAIAdapter(
+            api_key=API_KEY,
+            endpoint=server.azure_endpoint,
+            deployment=TEXT_MODEL,
+            api_version="1999-01-01",
+        )
+        assert wrong_version.complete("system", "user") is None
+        assert any("api-version" in error for error in server.take_errors())
+
+
+# ---------------------------------------------------------------------------
+# Configuration resolution
+# ---------------------------------------------------------------------------
 
 
 class TestResolveLLMConfig:
-    @pytest.fixture(autouse=True)
-    def _clean_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        for name in _LLM_ENV_VARS:
-            monkeypatch.delenv(name, raising=False)
-
     def test_returns_none_without_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
         assert resolve_llm_config() is None
 
-    def test_legacy_nest_ai_vars_are_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Pre-rename NEST_AI_* variables never configure an LLM, only get reported."""
+    def test_legacy_nest_ai_vars_are_reported_but_never_configure_an_llm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert legacy_llm_env_vars() == []
         monkeypatch.setenv("NEST_AI_API_KEY", "old-key")
         monkeypatch.setenv("NEST_AI_MODEL", "old-model")
         assert resolve_llm_config() is None
         assert legacy_llm_env_vars() == ["NEST_AI_API_KEY", "NEST_AI_MODEL"]
-
-    def test_no_legacy_vars_reported_when_absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("NEST_AI_API_KEY", raising=False)
-        assert legacy_llm_env_vars() == []
 
     def test_reports_which_variable_supplied_the_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("NEST_API_KEY", "legacy-key")
@@ -110,897 +258,150 @@ class TestResolveLLMConfig:
         assert config.endpoint == DEFAULT_ENDPOINT
         assert config.text_model is None
 
-    def test_vision_model_falls_back_to_text_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("NEST_LLM_API_KEY", "k")
-        monkeypatch.setenv("NEST_TEXT_MODEL", "text-m")
-        config = resolve_llm_config()
-        assert config is not None
-        assert config.vision_model == "text-m"
-
     def test_api_key_is_hidden_from_repr(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("NEST_LLM_API_KEY", "super-secret")
         assert "super-secret" not in repr(resolve_llm_config())
 
+    @pytest.mark.parametrize(
+        ("endpoint", "is_azure"),
+        [
+            ("https://myorg.openai.azure.com", True),
+            ("https://MyOrg.OpenAI.Azure.COM/openai/deployments", True),
+            ("https://api.openai.com/v1", False),
+            ("https://jbb-ai-proxy.azurewebsites.net/v1", False),
+            ("", False),
+        ],
+    )
+    def test_azure_is_chosen_only_by_the_openai_azure_host(
+        self, endpoint: str, is_azure: bool
+    ) -> None:
+        config = LLMConfig("k", "NEST_LLM_API_KEY", endpoint, "m", "m")
+        assert config.is_azure is is_azure
 
-# ---------------------------------------------------------------------------
-# Factory: create_llm_provider()
-# ---------------------------------------------------------------------------
 
+class TestProviderFactoriesThroughTheWire:
+    """Environment precedence is observed by what the server receives."""
 
-class TestCreateLLMProvider:
-    """Tests for create_llm_provider() factory function."""
+    def test_text_provider_uses_the_nest_llm_variables(
+        self, monkeypatch: pytest.MonkeyPatch, loopback_llm: LoopbackLLMServer
+    ) -> None:
+        _use_loopback(monkeypatch, loopback_llm)
 
-    def test_create_with_nest_llm_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """NEST_LLM_API_KEY set → returns adapter with correct config."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "nest-llm-key-123")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://custom.api/v1")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
+        provider = create_llm_provider()
 
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            result = create_llm_provider()
+        assert isinstance(provider, OpenAIAdapter)
+        assert provider.model_name == TEXT_MODEL
+        assert provider.complete("system", "user") is not None
+        assert loopback_llm.count("text") == 1
 
-        assert result is not None
-        assert result.model_name == "gpt-4o"
-        mock_openai.assert_called_once_with(
-            api_key="nest-llm-key-123",
-            base_url="https://custom.api/v1",
-            timeout=LLM_REQUEST_TIMEOUT,
-        )
+    def test_vision_provider_uses_the_nest_llm_variables(
+        self, monkeypatch: pytest.MonkeyPatch, loopback_llm: LoopbackLLMServer
+    ) -> None:
+        _use_loopback(monkeypatch, loopback_llm)
 
-    def test_create_with_openai_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """OPENAI_ vars are ignored; no NEST_ key set → returns None."""
-        monkeypatch.delenv("NEST_LLM_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-        monkeypatch.setenv("OPENAI_API_KEY", "openai-key-456")
-        monkeypatch.setenv("OPENAI_MODEL", "gpt-3.5-turbo")
+        provider = create_vision_provider()
 
-        result = create_llm_provider()
+        assert isinstance(provider, OpenAIVisionAdapter)
+        assert provider.model_name == VISION_MODEL
+        assert provider.complete_with_image("Describe", IMAGE_B64) is not None
+        assert loopback_llm.count("vision") == 1
 
-        assert result is None
+    def test_current_variables_win_over_their_older_fallbacks(
+        self, monkeypatch: pytest.MonkeyPatch, loopback_llm: LoopbackLLMServer
+    ) -> None:
+        _use_loopback(monkeypatch, loopback_llm)
+        monkeypatch.setenv("NEST_API_KEY", "other-key")
+        monkeypatch.setenv("NEST_BASE_URL", "http://127.0.0.1:9/v1")
+        monkeypatch.setenv("NEST_TEXT_MODEL", "other-text")
+        monkeypatch.setenv("NEST_VISION_MODEL", "other-vision")
 
-    def test_create_no_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No keys → returns None."""
-        monkeypatch.delenv("NEST_LLM_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
+        text = create_llm_provider()
+        vision = create_vision_provider()
 
-        result = create_llm_provider()
+        assert text is not None
+        assert vision is not None
+        assert text.complete("system", "user") is not None
+        assert vision.complete_with_image("Describe", IMAGE_B64) is not None
+        assert [r.kind for r in loopback_llm.requests] == ["text", "vision"]
 
-        assert result is None
+    def test_older_variables_configure_the_provider_when_current_ones_are_absent(
+        self, monkeypatch: pytest.MonkeyPatch, loopback_llm: LoopbackLLMServer
+    ) -> None:
+        monkeypatch.setenv("NEST_API_KEY", API_KEY)
+        monkeypatch.setenv("NEST_BASE_URL", loopback_llm.base_url)
+        monkeypatch.setenv("NEST_TEXT_MODEL", TEXT_MODEL)
+        monkeypatch.setenv("NEST_VISION_MODEL", VISION_MODEL)
 
-    def test_openai_vars_not_consulted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """OPENAI_ env vars are ignored; only NEST_ vars are read."""
-        monkeypatch.delenv("NEST_LLM_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
+        text = create_llm_provider()
+        vision = create_vision_provider()
+
+        assert text is not None
+        assert vision is not None
+        assert text.complete("system", "user") is not None
+        assert vision.complete_with_image("Describe", IMAGE_B64) is not None
+
+    def test_vision_model_falls_back_to_the_text_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with LoopbackLLMServer(vision_model=TEXT_MODEL) as server:
+            monkeypatch.setenv("NEST_LLM_API_KEY", API_KEY)
+            monkeypatch.setenv("NEST_LLM_ENDPOINT", server.base_url)
+            monkeypatch.setenv("NEST_LLM_MODEL", TEXT_MODEL)
+
+            vision = create_vision_provider()
+
+            assert vision is not None
+            assert vision.complete_with_image("Describe", IMAGE_B64) is not None
+
+    def test_endpoint_defaults_to_the_public_openai_api(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
+        config = resolve_llm_config()
+        assert config is not None
+        assert config.endpoint == "https://api.openai.com/v1"
+
+    def test_foreign_provider_variables_configure_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
         monkeypatch.setenv("OPENAI_MODEL", "gpt-4o")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "azure-key")
 
-        result = create_llm_provider()
+        assert create_llm_provider() is None
+        assert create_vision_provider() is None
 
-        assert result is None
-
-    def test_nest_llm_takes_precedence(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """NEST_LLM_API_KEY takes precedence over NEST_API_KEY."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "nest-llm-key")
-        monkeypatch.setenv("NEST_API_KEY", "nest-key")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            result = create_llm_provider()
-
-        assert result is not None
-        mock_openai.assert_called_once_with(
-            api_key="nest-llm-key", base_url=DEFAULT_ENDPOINT, timeout=LLM_REQUEST_TIMEOUT
-        )
-
-    def test_endpoint_fallback_chain(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test three levels: NEST_LLM_ENDPOINT \u2192 NEST_BASE_URL \u2192 default."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        # Level 1: NEST_LLM_ENDPOINT wins
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://nest-llm-ep/v1")
-        monkeypatch.setenv("NEST_BASE_URL", "https://nest-ep/v1")
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            create_llm_provider()
-        mock_openai.assert_called_once_with(
-            api_key="key", base_url="https://nest-llm-ep/v1", timeout=LLM_REQUEST_TIMEOUT
-        )
-
-        # Level 2: NEST_BASE_URL fallback
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            create_llm_provider()
-        mock_openai.assert_called_once_with(
-            api_key="key", base_url="https://nest-ep/v1", timeout=LLM_REQUEST_TIMEOUT
-        )
-
-        # Level 3: default
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            create_llm_provider()
-        mock_openai.assert_called_once_with(
-            api_key="key", base_url=DEFAULT_ENDPOINT, timeout=LLM_REQUEST_TIMEOUT
-        )
-
-    def test_model_fallback_chain(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test three levels: NEST_LLM_MODEL → NEST_TEXT_MODEL → None."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-
-        # Level 1: NEST_LLM_MODEL wins
-        monkeypatch.setenv("NEST_LLM_MODEL", "nest-llm-model")
-        monkeypatch.setenv("NEST_TEXT_MODEL", "nest-model")
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_llm_provider()
-        assert result is not None
-        assert result.model_name == "nest-llm-model"
-
-        # Level 2: NEST_TEXT_MODEL fallback
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_llm_provider()
-        assert result is not None
-        assert result.model_name == "nest-model"
-
-        # Level 3: no model → None
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_llm_provider()
-        assert result is None
-
-    def test_default_endpoint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No endpoint vars → https://api.openai.com/v1."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            create_llm_provider()
-        mock_openai.assert_called_once_with(
-            api_key="key", base_url="https://api.openai.com/v1", timeout=LLM_REQUEST_TIMEOUT
-        )
-
-    def test_no_model_configured_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        ("factory", "fragment"),
+        [(create_llm_provider, "No LLM model"), (create_vision_provider, "No vision model")],
+    )
+    def test_key_without_model_returns_none_and_explains(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        factory: Any,
+        fragment: str,
     ) -> None:
-        """No model vars → returns None and logs a warning."""
         monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
 
         with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = create_llm_provider()
-        assert result is None
-        assert "No LLM model configured" in caplog.text
+            assert factory() is None
 
+        assert fragment in caplog.text
 
-# ---------------------------------------------------------------------------
-# OpenAIAdapter.complete()
-# ---------------------------------------------------------------------------
-
-
-class TestOpenAIAdapterComplete:
-    """Tests for OpenAIAdapter.complete() method."""
-
-    def _make_adapter(self) -> OpenAIAdapter:
-        """Create an adapter with a mocked client."""
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            return OpenAIAdapter(
-                api_key="test-key",
-                endpoint="https://api.test.com/v1",
-                model="test-model",
-            )
-
-    def test_complete_success(self) -> None:
-        """Mock openai client, verify LLMCompletionResult returned."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(
-            content="Generated text", prompt_tokens=15, completion_tokens=8
-        )
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        result = adapter.complete("You are helpful.", "Say hello")
-
-        assert result is not None
-        assert isinstance(result, LLMCompletionResult)
-        assert result.text == "Generated text"
-        assert result.prompt_tokens == 15
-        assert result.completion_tokens == 8
-
-    def test_complete_api_error(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Mock openai raising APIError → returns None, logs warning."""
-        adapter = self._make_adapter()
-        adapter._client.chat.completions.create = MagicMock(side_effect=Exception("API error"))
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "LLM call failed" in caplog.text
-
-    def test_complete_network_error(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Mock connection error → returns None, logs warning."""
-        adapter = self._make_adapter()
-        adapter._client.chat.completions.create = MagicMock(
-            side_effect=ConnectionError("Network unreachable")
-        )
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "LLM call failed" in caplog.text
-
-    def test_complete_timeout(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Mock timeout → returns None, logs warning."""
-        adapter = self._make_adapter()
-        adapter._client.chat.completions.create = MagicMock(
-            side_effect=TimeoutError("Request timed out")
-        )
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "LLM call failed" in caplog.text
-
-    def test_complete_empty_choices(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Response with empty choices → returns None, logs warning."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(empty_choices=True)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "empty choices" in caplog.text
-
-    def test_complete_none_content(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Response content is None → returns None, logs warning."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(content=None)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "None content" in caplog.text
-
-    def test_complete_none_usage(self) -> None:
-        """Response usage is None → returns result with 0 tokens."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(none_usage=True)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        result = adapter.complete("system", "user")
-
-        assert result is not None
-        assert result.text == "Hello from LLM"
-        assert result.prompt_tokens == 0
-        assert result.completion_tokens == 0
-
-
-# ---------------------------------------------------------------------------
-# Protocol compliance
-# ---------------------------------------------------------------------------
-
-
-class TestProtocolCompliance:
-    """Tests for protocol compliance."""
-
-    def test_adapter_satisfies_protocol(self) -> None:
-        """isinstance(adapter, LLMProviderProtocol) is True."""
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            adapter = OpenAIAdapter(
-                api_key="key", endpoint="https://api.test.com/v1", model="model"
-            )
-        assert isinstance(adapter, LLMProviderProtocol)
-
-    def test_azure_adapter_implements_protocol(self) -> None:
-        """isinstance(AzureOpenAIAdapter, LLMProviderProtocol) is True."""
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI"):
-            adapter = AzureOpenAIAdapter(
-                api_key="key",
-                endpoint="https://myorg.openai.azure.com",
-                deployment="gpt-4o",
-                api_version="2024-12-01-preview",
-            )
-        assert isinstance(adapter, LLMProviderProtocol)
-
-
-# ---------------------------------------------------------------------------
-# Azure endpoint detection
-# ---------------------------------------------------------------------------
-
-
-class TestIsAzureEndpoint:
-    """Tests for _is_azure_endpoint() helper."""
-
-    def test_azure_endpoint_detected(self) -> None:
-        assert _is_azure_endpoint("https://myorg.openai.azure.com") is True
-
-    def test_azure_endpoint_with_path(self) -> None:
-        assert _is_azure_endpoint("https://myorg.openai.azure.com/openai/deployments") is True
-
-    def test_azure_endpoint_case_insensitive(self) -> None:
-        assert _is_azure_endpoint("https://MyOrg.OpenAI.Azure.COM") is True
-
-    def test_standard_openai_not_azure(self) -> None:
-        assert _is_azure_endpoint("https://api.openai.com/v1") is False
-
-    def test_custom_endpoint_not_azure(self) -> None:
-        assert _is_azure_endpoint("https://custom-llm.example.com/v1") is False
-
-    def test_empty_string_not_azure(self) -> None:
-        assert _is_azure_endpoint("") is False
-
-
-# ---------------------------------------------------------------------------
-# Factory: Azure adapter creation
-# ---------------------------------------------------------------------------
-
-
-class TestCreateLLMProviderAzure:
-    """Tests for create_llm_provider() with Azure endpoints."""
-
-    def test_create_returns_azure_adapter_for_azure_endpoint(
+    def test_azure_host_selects_the_azure_adapters_with_the_default_api_version(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Azure endpoint URL → returns AzureOpenAIAdapter."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "azure-key-123")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://myorg.openai.azure.com")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI") as mock_azure:
-            result = create_llm_provider()
-
-        assert result is not None
-        assert isinstance(result, AzureOpenAIAdapter)
-        assert result.model_name == "gpt-4o"
-        mock_azure.assert_called_once_with(
-            api_key="azure-key-123",
-            azure_endpoint="https://myorg.openai.azure.com",
-            api_version=DEFAULT_AZURE_API_VERSION,
-            timeout=LLM_REQUEST_TIMEOUT,
-        )
-
-    def test_create_returns_openai_adapter_for_standard_endpoint(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Standard OpenAI endpoint → returns OpenAIAdapter (not Azure)."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "openai-key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://api.openai.com/v1")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o-mini")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_llm_provider()
-
-        assert result is not None
-        assert isinstance(result, OpenAIAdapter)
-
-
-# ---------------------------------------------------------------------------
-# AzureOpenAIAdapter.complete()
-# ---------------------------------------------------------------------------
-
-
-class TestAzureOpenAIAdapterComplete:
-    """Tests for AzureOpenAIAdapter.complete() method."""
-
-    def _make_adapter(self) -> AzureOpenAIAdapter:
-        """Create an Azure adapter with a mocked client."""
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI"):
-            return AzureOpenAIAdapter(
-                api_key="test-key",
-                endpoint="https://myorg.openai.azure.com",
-                deployment="gpt-4o",
-                api_version="2024-12-01-preview",
-            )
-
-    def test_complete_success(self) -> None:
-        """Mock Azure client, verify LLMCompletionResult returned."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(
-            content="Azure response", prompt_tokens=20, completion_tokens=10
-        )
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        result = adapter.complete("You are helpful.", "Say hello")
-
-        assert result is not None
-        assert isinstance(result, LLMCompletionResult)
-        assert result.text == "Azure response"
-        assert result.prompt_tokens == 20
-        assert result.completion_tokens == 10
-
-    def test_complete_error_returns_none(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Azure API error → returns None, logs warning."""
-        adapter = self._make_adapter()
-        adapter._client.chat.completions.create = MagicMock(
-            side_effect=Exception("Azure API error")
-        )
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "LLM call failed" in caplog.text
-
-    def test_complete_empty_choices(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Response with empty choices → returns None."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(empty_choices=True)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "empty choices" in caplog.text
-
-    def test_complete_none_content(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Response content is None → returns None."""
-        adapter = self._make_adapter()
-        mock_response = _make_mock_response(content=None)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete("system", "user")
-
-        assert result is None
-        assert "None content" in caplog.text
-
-    def test_model_name_returns_deployment(self) -> None:
-        """model_name property returns deployment name."""
-        adapter = self._make_adapter()
-        assert adapter.model_name == "gpt-4o"
-
-
-# ---------------------------------------------------------------------------
-# Vision adapters: protocol compliance
-# ---------------------------------------------------------------------------
-
-
-class TestVisionProtocolCompliance:
-    """Tests for VisionLLMProviderProtocol compliance."""
-
-    def test_openai_vision_adapter_satisfies_protocol(self) -> None:
-        """isinstance(OpenAIVisionAdapter(...), VisionLLMProviderProtocol) is True."""
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            adapter = OpenAIVisionAdapter(
-                api_key="key", endpoint="https://api.test.com/v1", model="gpt-4.1"
-            )
-        assert isinstance(adapter, VisionLLMProviderProtocol)
-
-    def test_azure_vision_adapter_satisfies_protocol(self) -> None:
-        """isinstance(AzureOpenAIVisionAdapter(...), VisionLLMProviderProtocol) is True."""
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI"):
-            adapter = AzureOpenAIVisionAdapter(
-                api_key="key",
-                endpoint="https://myorg.openai.azure.com",
-                deployment="gpt-4.1",
-                api_version="2024-12-01-preview",
-            )
-        assert isinstance(adapter, VisionLLMProviderProtocol)
-
-
-# ---------------------------------------------------------------------------
-# Vision adapters: OpenAIVisionAdapter.complete_with_image()
-# ---------------------------------------------------------------------------
-
-
-class TestVisionAdapters:
-    """Tests for OpenAIVisionAdapter and AzureOpenAIVisionAdapter."""
-
-    def _make_openai_adapter(self) -> OpenAIVisionAdapter:
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            return OpenAIVisionAdapter(
-                api_key="test-key",
-                endpoint="https://api.test.com/v1",
-                model="gpt-4.1",
-            )
-
-    def _make_azure_adapter(self) -> AzureOpenAIVisionAdapter:
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI"):
-            return AzureOpenAIVisionAdapter(
-                api_key="test-key",
-                endpoint="https://myorg.openai.azure.com",
-                deployment="gpt-4.1",
-                api_version="2024-12-01-preview",
-            )
-
-    # 6.3 — success (OpenAI)
-    def test_complete_with_image_success_openai(self) -> None:
-        """Mock client returns valid response — LLMCompletionResult with correct fields."""
-        adapter = self._make_openai_adapter()
-        mock_response = _make_mock_response(
-            content="A dog in a park", prompt_tokens=20, completion_tokens=8
-        )
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        result = adapter.complete_with_image("Describe this image", "abc123", "image/png")
-
-        assert result is not None
-        assert isinstance(result, LLMCompletionResult)
-        assert result.text == "A dog in a park"
-        assert result.prompt_tokens == 20
-        assert result.completion_tokens == 8
-
-    # 6.4 — correct payload structure
-    def test_complete_with_image_correct_payload(self) -> None:
-        """Verify exact multi-modal message payload sent to API."""
-        adapter = self._make_openai_adapter()
-        mock_response = _make_mock_response(content="ok")
-        mock_create = MagicMock(return_value=mock_response)
-        adapter._client.chat.completions.create = mock_create
-
-        adapter.complete_with_image("Describe this", "base64data", "image/jpeg")
-
-        # Extract messages from keyword args
-        messages = mock_create.call_args.kwargs["messages"]
-        assert len(messages) == 1
-        msg = messages[0]
-        assert msg["role"] == "user"
-        content_blocks = msg["content"]
-        assert len(content_blocks) == 2
-        assert content_blocks[0] == {"type": "text", "text": "Describe this"}
-        assert content_blocks[1] == {
-            "type": "image_url",
-            "image_url": {"url": "data:image/jpeg;base64,base64data"},
-        }
-
-    # 6.5 — default mime_type
-    def test_complete_with_image_default_mime_type(self) -> None:
-        """Calling without mime_type → image/png appears in the URL."""
-        adapter = self._make_openai_adapter()
-        mock_response = _make_mock_response(content="ok")
-        mock_create = MagicMock(return_value=mock_response)
-        adapter._client.chat.completions.create = mock_create
-
-        adapter.complete_with_image("Describe this", "imgdata")
-
-        messages = mock_create.call_args.kwargs["messages"]
-        url = messages[0]["content"][1]["image_url"]["url"]
-        assert "image/png" in url
-
-    # 6.6 — API exception
-    def test_complete_with_image_api_exception(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Exception raised by API → returns None, logs 'Vision LLM call failed'."""
-        adapter = self._make_openai_adapter()
-        adapter._client.chat.completions.create = MagicMock(side_effect=Exception("boom"))
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete_with_image("prompt", "data")
-
-        assert result is None
-        assert "Vision LLM call failed" in caplog.text
-
-    # 6.7 — empty choices
-    def test_complete_with_image_empty_choices(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Empty choices → returns None, logs warning."""
-        adapter = self._make_openai_adapter()
-        mock_response = _make_mock_response(empty_choices=True)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete_with_image("prompt", "data")
-
-        assert result is None
-        assert "empty choices" in caplog.text
-
-    # 6.8 — None content
-    def test_complete_with_image_none_content(self, caplog: pytest.LogCaptureFixture) -> None:
-        """None content → returns None, logs warning."""
-        adapter = self._make_openai_adapter()
-        mock_response = _make_mock_response(content=None)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = adapter.complete_with_image("prompt", "data")
-
-        assert result is None
-        assert "None content" in caplog.text
-
-    # 6.9 — None usage
-    def test_complete_with_image_none_usage(self) -> None:
-        """None usage → returns result with prompt_tokens=0, completion_tokens=0."""
-        adapter = self._make_openai_adapter()
-        mock_response = _make_mock_response(none_usage=True)
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        result = adapter.complete_with_image("prompt", "data")
-
-        assert result is not None
-        assert result.prompt_tokens == 0
-        assert result.completion_tokens == 0
-
-    # 6.9.1 — model_name property (OpenAI)
-    def test_openai_vision_adapter_model_name(self) -> None:
-        """OpenAIVisionAdapter.model_name returns the configured model."""
-        adapter = self._make_openai_adapter()
-        assert adapter.model_name == "gpt-4.1"
-
-    # 6.10 — Azure success
-    def test_complete_with_image_azure_success(self) -> None:
-        """AzureOpenAIVisionAdapter — same scenario passes correctly."""
-        adapter = self._make_azure_adapter()
-        mock_response = _make_mock_response(
-            content="Azure vision response", prompt_tokens=30, completion_tokens=12
-        )
-        adapter._client.chat.completions.create = MagicMock(return_value=mock_response)
-
-        result = adapter.complete_with_image("Describe this image", "abc123", "image/png")
-
-        assert result is not None
-        assert isinstance(result, LLMCompletionResult)
-        assert result.text == "Azure vision response"
-        assert result.prompt_tokens == 30
-        assert result.completion_tokens == 12
-
-    # 6.10.1 — Azure payload structure (AC2 parity)
-    def test_complete_with_image_azure_correct_payload(self) -> None:
-        """AzureOpenAIVisionAdapter — exact multi-modal message payload sent to API."""
-        adapter = self._make_azure_adapter()
-        mock_response = _make_mock_response(content="ok")
-        mock_create = MagicMock(return_value=mock_response)
-        adapter._client.chat.completions.create = mock_create
-
-        adapter.complete_with_image("Describe this", "base64data", "image/jpeg")
-
-        messages = mock_create.call_args.kwargs["messages"]
-        assert len(messages) == 1
-        msg = messages[0]
-        assert msg["role"] == "user"
-        content_blocks = msg["content"]
-        assert len(content_blocks) == 2
-        assert content_blocks[0] == {"type": "text", "text": "Describe this"}
-        assert content_blocks[1] == {
-            "type": "image_url",
-            "image_url": {"url": "data:image/jpeg;base64,base64data"},
-        }
-
-
-# ---------------------------------------------------------------------------
-# Factory: create_vision_provider()
-# ---------------------------------------------------------------------------
-
-
-class TestCreateVisionProvider:
-    """Tests for create_vision_provider() factory function."""
-
-    # 6.11 — no API key
-    def test_no_api_key_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Both key env vars unset → returns None."""
-        monkeypatch.delenv("NEST_LLM_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        result = create_vision_provider()
-
-        assert result is None
-
-    # 6.12 — NEST_LLM_VISION_MODEL wins
-    def test_nest_llm_vision_model_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """NEST_LLM_VISION_MODEL set → adapter uses that model."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.setenv("NEST_LLM_VISION_MODEL", "gpt-4-vision-primary")
-        monkeypatch.setenv("NEST_VISION_MODEL", "gpt-4-vision-preview")
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_vision_provider()
-
-        assert result is not None
-        assert result.model_name == "gpt-4-vision-primary"
-
-    # 6.13 — NEST_VISION_MODEL fallback (OPENAI_VISION_MODEL no longer consulted)
-    def test_openai_vision_model_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """OPENAI_VISION_MODEL is ignored; NEST_LLM_MODEL set → uses NEST_LLM_MODEL."""
-        monkeypatch.setenv("NEST_API_KEY", "key")
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-5-nano")
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_vision_provider()
-
-        assert result is not None
-        assert result.model_name == "gpt-5-nano"
-
-    # 6.14 — no vision model and no text model → None
-    def test_no_vision_model_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """No vision or text model vars set → returns None and logs a warning."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = create_vision_provider()
-
-        assert result is None
-        assert "No vision model configured" in caplog.text
-
-    # 6.14b — NEST_LLM_MODEL fallback for non-Azure endpoint
-    def test_nest_llm_model_fallback_non_azure(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Non-Azure + NEST_LLM_MODEL set, no vision vars → uses NEST_LLM_MODEL for vision."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.delenv("NEST_LLM_ENDPOINT", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4.1")
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI"):
-            result = create_vision_provider()
-
-        assert result is not None
-        assert isinstance(result, OpenAIVisionAdapter)
-        assert result.model_name == "gpt-4.1"
-
-    # 6.15 — Azure routing
-    def test_azure_endpoint_returns_azure_adapter(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Azure endpoint with a text model set → AzureOpenAIVisionAdapter."""
         monkeypatch.setenv("NEST_LLM_API_KEY", "azure-key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://myorg.openai.azure.com")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-        monkeypatch.delenv("OPENAI_MODEL", raising=False)
+        monkeypatch.setenv("NEST_LLM_ENDPOINT", AZURE_HOST_ENDPOINT)
+        monkeypatch.setenv("NEST_LLM_MODEL", "text-deploy")
+        monkeypatch.setenv("NEST_LLM_VISION_MODEL", "vision-deploy")
 
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI") as mock_azure:
-            result = create_vision_provider()
+        text = create_llm_provider()
+        vision = create_vision_provider()
 
-        assert result is not None
-        assert isinstance(result, AzureOpenAIVisionAdapter)
-        assert result.model_name == "gpt-4o"
-        mock_azure.assert_called_once_with(
-            api_key="azure-key",
-            azure_endpoint="https://myorg.openai.azure.com",
-            api_version=DEFAULT_AZURE_API_VERSION,
-            timeout=LLM_REQUEST_TIMEOUT,
-        )
-
-    # 6.15z — Azure with no model at all → None
-    def test_azure_no_model_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Azure endpoint with no model configured → returns None."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "azure-key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://myorg.openai.azure.com")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with caplog.at_level(logging.WARNING, logger="nest.adapters.llm_provider"):
-            result = create_vision_provider()
-
-        assert result is None
-        assert "No vision model configured" in caplog.text
-
-    # 6.15b — Azure falls back to NEST_LLM_MODEL when no vision model is set
-    def test_azure_falls_back_to_nest_llm_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Azure + NEST_LLM_MODEL set, no vision vars → uses NEST_LLM_MODEL as deployment."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "azure-key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://myorg.openai.azure.com")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o")
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI"):
-            result = create_vision_provider()
-
-        assert result is not None
-        assert isinstance(result, AzureOpenAIVisionAdapter)
-        assert result.model_name == "gpt-4o"
-
-    # 6.15c — Azure with no model set → None
-    def test_azure_falls_back_to_openai_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Azure with no NEST_ model vars set → returns None."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "azure-key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://myorg.openai.azure.com")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_LLM_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-        monkeypatch.delenv("NEST_LLM_MODEL", raising=False)
-        monkeypatch.delenv("NEST_TEXT_MODEL", raising=False)
-
-        result = create_vision_provider()
-
-        assert result is None
-
-    # 6.15d — NEST_LLM_VISION_MODEL always wins on Azure too
-    def test_azure_explicit_vision_model_wins_over_text_model(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Azure + explicit NEST_LLM_VISION_MODEL → vision model overrides NEST_LLM_MODEL."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "azure-key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://myorg.openai.azure.com")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-        monkeypatch.setenv("NEST_LLM_VISION_MODEL", "gpt-4o-vision-deploy")
-        monkeypatch.setenv("NEST_VISION_MODEL", "ignored")
-        monkeypatch.setenv("NEST_LLM_MODEL", "gpt-4o-mini-deploy")
-        monkeypatch.setenv("NEST_TEXT_MODEL", "gpt-4o-mini-deploy")
-
-        with patch("nest.adapters.llm_provider.openai.AzureOpenAI"):
-            result = create_vision_provider()
-
-        assert result is not None
-        assert isinstance(result, AzureOpenAIVisionAdapter)
-        assert result.model_name == "gpt-4o-vision-deploy"
-
-    # 6.16 — NEST_LLM_ENDPOINT propagates to vision adapter
-    def test_nest_llm_endpoint_propagates_to_vision_adapter(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """NEST_LLM_ENDPOINT → vision adapter uses same endpoint."""
-        monkeypatch.setenv("NEST_LLM_API_KEY", "key")
-        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://custom-vision.api/v1")
-        monkeypatch.setenv("NEST_LLM_VISION_MODEL", "gpt-4-vision")
-        monkeypatch.delenv("NEST_API_KEY", raising=False)
-        monkeypatch.delenv("NEST_BASE_URL", raising=False)
-        monkeypatch.delenv("NEST_VISION_MODEL", raising=False)
-
-        with patch("nest.adapters.llm_provider.openai.OpenAI") as mock_openai:
-            result = create_vision_provider()
-
-        assert result is not None
-        assert isinstance(result, OpenAIVisionAdapter)
-        mock_openai.assert_called_once_with(
-            api_key="key", base_url="https://custom-vision.api/v1", timeout=LLM_REQUEST_TIMEOUT
-        )
+        assert isinstance(text, AzureOpenAIAdapter)
+        assert isinstance(vision, AzureOpenAIVisionAdapter)
+        assert (text.model_name, vision.model_name) == ("text-deploy", "vision-deploy")
+        assert str(text._client._base_url).startswith(AZURE_HOST_ENDPOINT)  # type: ignore[attr-defined]
+        assert text._client._custom_query == {"api-version": DEFAULT_AZURE_API_VERSION}  # type: ignore[attr-defined]
