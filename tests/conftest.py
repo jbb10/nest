@@ -50,43 +50,6 @@ def loopback_llm() -> Iterator[LoopbackLLMServer]:
         yield server
 
 
-class MockFileSystem:
-    """Mock filesystem for testing.
-
-    Implements FileSystemProtocol for unit tests without real I/O.
-    """
-
-    def __init__(self) -> None:
-        self.created_dirs: list[Path] = []
-        self.written_files: dict[Path, str] = {}
-        self.existing_paths: set[Path] = set()
-        self.file_contents: dict[Path, str] = {}
-
-    def create_directory(self, path: Path) -> None:
-        self.created_dirs.append(path)
-
-    def write_text(self, path: Path, content: str) -> None:
-        self.written_files[path] = content
-
-    def read_text(self, path: Path) -> str:
-        if path in self.file_contents:
-            return self.file_contents[path]
-        raise FileNotFoundError(f"File not found: {path}")
-
-    def exists(self, path: Path) -> bool:
-        return path in self.existing_paths
-
-    def append_text(self, path: Path, content: str) -> None:
-        existing = self.written_files.get(path, "")
-        self.written_files[path] = existing + content
-
-
-@pytest.fixture
-def mock_filesystem() -> MockFileSystem:
-    """Provide a fresh MockFileSystem instance."""
-    return MockFileSystem()
-
-
 E2E_DIRECTORY = Path(__file__).parent / "e2e"
 
 

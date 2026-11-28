@@ -1,223 +1,83 @@
-"""Tests for core/version.py — Semver parsing, sorting, comparison.
-
-Covers AC #2 (Semver Parsing), AC #3 (Version Sorting),
-AC #4 (Non-Semver Tags Filtered), AC #5 (Version Comparison Annotations).
-"""
+"""Tests for core/version.py - semver parsing, sorting and comparison."""
 
 import pytest
 
 from nest.core.version import Version, compare_versions, is_newer, parse_version, sort_versions
 
-# ---------------------------------------------------------------------------
-# AC #2: Semver Parsing
-# ---------------------------------------------------------------------------
-
 
 class TestParseVersion:
-    """Tests for parse_version()."""
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("v1.2.3", Version(1, 2, 3)),
+            ("1.2.3", Version(1, 2, 3)),
+            ("v0.0.0", Version(0, 0, 0)),
+            ("v10.20.300", Version(10, 20, 300)),
+            ("  v1.0.0  ", Version(1, 0, 0)),
+        ],
+    )
+    def test_valid_versions(self, text: str, expected: Version) -> None:
+        assert parse_version(text) == expected
 
-    def test_parse_with_v_prefix(self) -> None:
-        """AC #2: Parses 'v1.2.3' correctly."""
-        result = parse_version("v1.2.3")
-        assert result == Version(1, 2, 3)
-
-    def test_parse_without_v_prefix(self) -> None:
-        """AC #2: Parses '1.2.3' correctly."""
-        result = parse_version("1.2.3")
-        assert result == Version(1, 2, 3)
-
-    def test_parse_zero_versions(self) -> None:
-        """AC #2: Parses '0.0.0' correctly."""
-        result = parse_version("v0.0.0")
-        assert result == Version(0, 0, 0)
-
-    def test_parse_large_numbers(self) -> None:
-        """AC #2: Parses large version numbers."""
-        result = parse_version("v10.20.300")
-        assert result == Version(10, 20, 300)
-
-    def test_parse_strips_whitespace(self) -> None:
-        """AC #2: Strips leading/trailing whitespace."""
-        result = parse_version("  v1.0.0  ")
-        assert result == Version(1, 0, 0)
-
-    def test_returns_none_for_non_semver_latest(self) -> None:
-        """AC #4: Returns None for 'latest'."""
-        assert parse_version("latest") is None
-
-    def test_returns_none_for_non_semver_beta(self) -> None:
-        """AC #4: Returns None for 'beta'."""
-        assert parse_version("beta") is None
-
-    def test_returns_none_for_non_semver_docs_update(self) -> None:
-        """AC #4: Returns None for 'docs-update'."""
-        assert parse_version("docs-update") is None
-
-    def test_returns_none_for_missing_patch(self) -> None:
-        """AC #4: Returns None for 'v1.2' (missing patch)."""
-        assert parse_version("v1.2") is None
-
-    def test_returns_none_for_extra_segments(self) -> None:
-        """AC #4: Returns None for 'v1.2.3.4' (extra segment)."""
-        assert parse_version("v1.2.3.4") is None
-
-    def test_returns_none_for_prerelease(self) -> None:
-        """AC #4: Returns None for 'v1.2.3-beta' (prerelease)."""
-        assert parse_version("v1.2.3-beta") is None
-
-    def test_returns_none_for_empty_string(self) -> None:
-        """AC #4: Returns None for empty string."""
-        assert parse_version("") is None
-
-
-# ---------------------------------------------------------------------------
-# AC #3: Version Sorting (Newest First)
-# ---------------------------------------------------------------------------
+    @pytest.mark.parametrize(
+        "text", ["latest", "beta", "docs-update", "v1.2", "v1.2.3.4", "v1.2.3-beta", ""]
+    )
+    def test_invalid_grammar_returns_none(self, text: str) -> None:
+        assert parse_version(text) is None
 
 
 class TestSortVersions:
-    """Tests for sort_versions()."""
+    def test_sorts_numerically_newest_first_normalizing_filtering_and_deduplicating(self) -> None:
+        tags = ["v1.9.0", "latest", "1.10.0", "v1.10.0", "v2.0.0", "beta", "v1.0.2", "v1.0.10"]
 
-    def test_sorts_newest_first(self) -> None:
-        """AC #3: Versions returned sorted newest-first."""
-        tags = ["v1.0.0", "v1.3.1", "v1.2.0", "v1.4.0", "v1.1.0"]
-        result = sort_versions(tags)
-        assert result == ["1.4.0", "1.3.1", "1.2.0", "1.1.0", "1.0.0"]
+        assert sort_versions(tags) == ["2.0.0", "1.10.0", "1.9.0", "1.0.10", "1.0.2"]
 
-    def test_strips_v_prefix_in_output(self) -> None:
-        """AC #3: Output versions have v prefix stripped."""
-        result = sort_versions(["v2.0.0", "v1.0.0"])
-        assert result == ["2.0.0", "1.0.0"]
-
-    def test_handles_mixed_prefix(self) -> None:
-        """AC #3: Handles mix of v-prefixed and non-prefixed."""
-        result = sort_versions(["v1.0.0", "2.0.0", "v1.5.0"])
-        assert result == ["2.0.0", "1.5.0", "1.0.0"]
-
-    def test_filters_non_semver(self) -> None:
-        """AC #4: Non-semver tags are filtered out."""
-        tags = ["v1.0.0", "latest", "beta", "v2.0.0", "docs-update"]
-        result = sort_versions(tags)
-        assert result == ["2.0.0", "1.0.0"]
-
-    def test_empty_list(self) -> None:
-        """AC #7: Returns empty list when given empty input."""
+    def test_nothing_sortable_returns_empty(self) -> None:
         assert sort_versions([]) == []
-
-    def test_all_non_semver(self) -> None:
-        """AC #4: Returns empty when all tags are non-semver."""
-        assert sort_versions(["latest", "beta", "nightly"]) == []
-
-    def test_patch_ordering(self) -> None:
-        """AC #3: Patch versions sorted correctly."""
-        tags = ["v1.0.2", "v1.0.0", "v1.0.1"]
-        result = sort_versions(tags)
-        assert result == ["1.0.2", "1.0.1", "1.0.0"]
-
-    def test_deduplicates_normalized_versions(self) -> None:
-        """Duplicate tags with different prefixes are deduplicated."""
-        tags = ["v1.0.0", "1.0.0", "v2.0.0"]
-        result = sort_versions(tags)
-        assert result == ["2.0.0", "1.0.0"]
-
-
-# ---------------------------------------------------------------------------
-# AC #5: Version Comparison Annotations
-# ---------------------------------------------------------------------------
+        assert sort_versions(["latest", "nightly"]) == []
 
 
 class TestCompareVersions:
-    """Tests for compare_versions()."""
-
     def test_annotates_latest_and_installed(self) -> None:
-        """AC #5: Annotates latest and installed versions correctly."""
-        result = compare_versions("0.1.2", ["0.1.3", "0.1.2", "0.1.1", "0.1.0"])
-        assert result == [
+        assert compare_versions("0.1.2", ["0.1.3", "0.1.2", "0.1.1"]) == [
             ("0.1.3", "(latest)"),
             ("0.1.2", "(installed)"),
             ("0.1.1", ""),
-            ("0.1.0", ""),
         ]
 
-    def test_current_is_latest(self) -> None:
-        """AC #5: When current is latest, annotated with both."""
-        result = compare_versions("0.1.3", ["0.1.3", "0.1.2", "0.1.1"])
-        assert result == [
+    def test_installed_latest_version_gets_both_annotations_and_v_prefix_is_ignored(self) -> None:
+        assert compare_versions("v0.1.3", ["0.1.3", "0.1.2"]) == [
             ("0.1.3", "(installed) (latest)"),
             ("0.1.2", ""),
-            ("0.1.1", ""),
         ]
 
-    def test_current_not_in_list(self) -> None:
-        """AC #5: When current version not in available list."""
-        result = compare_versions("0.0.9", ["0.1.3", "0.1.2", "0.1.1"])
-        assert result == [
+    def test_installed_version_missing_from_the_list_is_not_annotated(self) -> None:
+        assert compare_versions("0.0.9", ["0.1.3", "0.1.2"]) == [
             ("0.1.3", "(latest)"),
             ("0.1.2", ""),
-            ("0.1.1", ""),
         ]
 
-    def test_single_version_is_installed_and_latest(self) -> None:
-        """AC #5: Single version that matches current."""
-        result = compare_versions("1.0.0", ["1.0.0"])
-        assert result == [("1.0.0", "(installed) (latest)")]
-
-    def test_single_version_not_installed(self) -> None:
-        """AC #5: Single version that doesn't match current."""
-        result = compare_versions("0.9.0", ["1.0.0"])
-        assert result == [("1.0.0", "(latest)")]
-
-    def test_empty_available(self) -> None:
-        """AC #7: Empty available list returns empty result."""
+    def test_empty_available_list(self) -> None:
         assert compare_versions("1.0.0", []) == []
-
-    def test_handles_v_prefix_in_current(self) -> None:
-        """AC #5: Handles v prefix in current version string."""
-        result = compare_versions("v0.1.2", ["0.1.3", "0.1.2"])
-        assert result == [
-            ("0.1.3", "(latest)"),
-            ("0.1.2", "(installed)"),
-        ]
-
-
-# ---------------------------------------------------------------------------
-# is_newer helper
-# ---------------------------------------------------------------------------
 
 
 class TestIsNewer:
-    """Tests for is_newer()."""
+    @pytest.mark.parametrize(
+        ("a", "b", "expected"),
+        [
+            ("1.0.1", "1.0.0", True),
+            ("1.10.0", "1.9.0", True),
+            ("2.0.0", "1.9.9", True),
+            ("v2.0.0", "v1.0.0", True),
+            ("1.0.0", "1.0.0", False),
+            ("1.0.0", "1.0.1", False),
+            ("1.9.0", "1.10.0", False),
+        ],
+    )
+    def test_numeric_ordering(self, a: str, b: str, expected: bool) -> None:
+        assert is_newer(a, b) is expected
 
-    def test_newer_patch(self) -> None:
-        """Detects newer patch version."""
-        assert is_newer("1.0.1", "1.0.0") is True
-
-    def test_newer_minor(self) -> None:
-        """Detects newer minor version."""
-        assert is_newer("1.1.0", "1.0.9") is True
-
-    def test_newer_major(self) -> None:
-        """Detects newer major version."""
-        assert is_newer("2.0.0", "1.9.9") is True
-
-    def test_not_newer_equal(self) -> None:
-        """Equal versions: not newer."""
-        assert is_newer("1.0.0", "1.0.0") is False
-
-    def test_not_newer_older(self) -> None:
-        """Older version: not newer."""
-        assert is_newer("1.0.0", "1.0.1") is False
-
-    def test_handles_v_prefix(self) -> None:
-        """Handles v prefix on both args."""
-        assert is_newer("v2.0.0", "v1.0.0") is True
-
-    def test_raises_on_invalid_a(self) -> None:
-        """Raises ValueError for non-semver version_a."""
+    @pytest.mark.parametrize(("a", "b"), [("latest", "1.0.0"), ("1.0.0", "beta")])
+    def test_invalid_versions_raise(self, a: str, b: str) -> None:
         with pytest.raises(ValueError, match="Invalid semver"):
-            is_newer("latest", "1.0.0")
-
-    def test_raises_on_invalid_b(self) -> None:
-        """Raises ValueError for non-semver version_b."""
-        with pytest.raises(ValueError, match="Invalid semver"):
-            is_newer("1.0.0", "beta")
+            is_newer(a, b)
