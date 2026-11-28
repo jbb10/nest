@@ -30,6 +30,8 @@ class TestInitE2E:
         assert list((target / "_nest_context").iterdir()) == []
         manifest = target / ".nest" / "manifest.json"
         assert {"nest_version", "files"} <= json.loads(manifest.read_text("utf-8")).keys()
+        for git_file in (".gitignore", ".gitattributes"):
+            assert b"\r" not in (target / git_file).read_bytes()
         agent_file = target / ".github" / "agents" / "nest.agent.md"
         assert agent_file.is_file()
         before = {p: p.read_bytes() for p in (manifest, agent_file)}

@@ -81,7 +81,7 @@ class TestDoctorE2E:
         diagnosis = run_cli(["doctor"], cwd=initialized_project, timeout=30)
 
         assert diagnosis.exit_code == 0
-        assert "Manifest:" in diagnosis.stdout
+        assert "Manifest missing" in diagnosis.stdout
         assert "Agent files missing" in diagnosis.stdout
         assert "nest doctor --fix" in diagnosis.stdout
         assert not manifest_path.exists()

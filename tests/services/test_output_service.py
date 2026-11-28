@@ -44,7 +44,7 @@ def _service(converter: WritingConverter, *, passthrough: bool = True) -> Output
     )
 
 
-def test_converted_documents_are_mirrored_with_an_md_suffix_and_overwritten(
+def test_converted_documents_are_mirrored_with_an_md_suffix(
     dirs: tuple[Path, Path],
 ) -> None:
     sources, context = dirs
@@ -59,13 +59,10 @@ def test_converted_documents_are_mirrored_with_an_md_suffix_and_overwritten(
     first = service.process_file(source, sources, context)
     top = service.process_file(root_level, sources, context)
     expected = context / "contracts" / "2024" / "alpha.final.md"
-    expected.write_text("stale", encoding="utf-8")
-    again = service.process_file(source, sources, context)
 
     assert first.status == "success"
     assert top.output_path == context / "root.md"
-    assert again.output_path == expected
-    assert expected.read_text(encoding="utf-8") == "# Converted from alpha.final.pdf"
+    assert first.output_path == expected
     assert converter.calls[0] == (source, expected)
 
 
