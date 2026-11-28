@@ -10,30 +10,9 @@ from pathlib import Path
 import pytest
 
 from nest.core.exceptions import ProcessingError
-from nest.core.models import DryRunResult, ProcessingResult, SyncResult
+from nest.core.models import DryRunResult, SyncResult
 from nest.ui.logger import setup_error_logger
-from support.project_builder import build_sync_service
-
-
-class ScriptedProcessor:
-    """Converts PDFs to markdown, failing or raising for configured file names."""
-
-    def __init__(self, fail: dict[str, str] | None = None, crash: dict[str, str] | None = None):
-        self.fail = fail or {}
-        self.crash = crash or {}
-        self.attempted: list[str] = []
-
-    def process(self, source: Path, output: Path) -> ProcessingResult:
-        self.attempted.append(source.name)
-        if source.name in self.crash:
-            raise RuntimeError(self.crash[source.name])
-        if source.name in self.fail:
-            return ProcessingResult(
-                source_path=source, status="failed", error=self.fail[source.name]
-            )
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(f"Converted {source.name}")
-        return ProcessingResult(source_path=source, status="success", output_path=output)
+from support.project_builder import ScriptedProcessor, build_sync_service
 
 
 def _snapshot(project: Path) -> dict[str, str]:

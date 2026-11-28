@@ -9,25 +9,12 @@ from pathlib import Path
 
 import yaml
 
-from nest.core.models import ProcessingResult, SyncResult
+from nest.core.models import SyncResult
 from nest.services.index_service import parse_index_descriptions
-from support.project_builder import build_sync_service
+from support.project_builder import ScriptedProcessor, build_sync_service
 
 
-class WritingProcessor:
-    """Writes a markdown output for every source, like a successful conversion."""
-
-    def __init__(self) -> None:
-        self.processed: list[str] = []
-
-    def process(self, source: Path, output: Path) -> ProcessingResult:
-        self.processed.append(source.name)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(f"Processed {source.name}")
-        return ProcessingResult(source_path=source, status="success", output_path=output)
-
-
-def _sync(project: Path, processor: WritingProcessor, **options: bool) -> SyncResult:
+def _sync(project: Path, processor: ScriptedProcessor, **options: bool) -> SyncResult:
     result = build_sync_service(project, processor).sync(**options)
     assert isinstance(result, SyncResult)
     return result
@@ -58,7 +45,7 @@ def test_sync_generates_index_for_converted_document(tmp_path: Path) -> None:
     (sources / "contracts").mkdir(parents=True)
     (sources / "contracts" / "doc.pdf").write_bytes(b"content")
 
-    build_sync_service(tmp_path, WritingProcessor()).sync()
+    build_sync_service(tmp_path, ScriptedProcessor()).sync()
 
     content = (tmp_path / ".nest" / "00_MASTER_INDEX.md").read_text()
     assert "# Nest Project Index" in content
@@ -81,14 +68,14 @@ def test_passthrough_and_curated_files_through_a_project_lifecycle(tmp_path: Pat
     (context / "curated.txt").write_bytes(b"user curated\n")
     (context / "curated.yaml").write_bytes(b"kind: curated\n")
     (context / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
-    processor = WritingProcessor()
+    processor = ScriptedProcessor()
 
     first = _sync(tmp_path, processor)
 
     # Passthrough: exact bytes, mirrored layout, no conversion, unsupported ZIP ignored.
     assert (context / "team" / "notes.txt").read_bytes() == b"team notes\n"
     assert (context / "api.yaml").read_bytes() == b"openapi: 3.0.0\ninfo:\n  title: Test API\n"
-    assert processor.processed == []
+    assert processor.attempted == []
     assert not (context / "archive.zip").exists()
     assert (first.processed_count, first.failed_count) == (2, 0)
     manifest = _manifest_files(tmp_path)
@@ -130,14 +117,14 @@ def test_explicit_markdown_wins_over_converted_pdf_with_the_same_output(tmp_path
     sources.mkdir()
     (sources / "report.md").write_text("# User's explicit report content")
     (sources / "report.pdf").write_bytes(b"%PDF-1.4\n")
-    processor = WritingProcessor()
+    processor = ScriptedProcessor()
 
     _sync(tmp_path, processor)
 
     assert (tmp_path / "_nest_context" / "report.md").read_text() == (
         "# User's explicit report content"
     )
-    assert processor.processed == []
+    assert processor.attempted == []
     manifest = _manifest_files(tmp_path)
     assert manifest["report.md"]["status"] == "success"
     assert manifest["report.pdf"]["status"] == "skipped"
@@ -152,7 +139,7 @@ def test_hints_describe_sources_and_legacy_glossary_hints_are_removed(tmp_path: 
     legacy = tmp_path / ".nest" / "00_GLOSSARY_HINTS.yaml"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("# Legacy hints\nterms: []\n")
-    processor = WritingProcessor()
+    processor = ScriptedProcessor()
 
     _sync(tmp_path, processor)
 
@@ -186,7 +173,7 @@ def test_description_survives_unchanged_source_and_clears_for_changed_source(
     sources.mkdir()
     (sources / "stable.txt").write_text("Stable content\n")
     (sources / "edited.txt").write_text("Original content\n")
-    processor = WritingProcessor()
+    processor = ScriptedProcessor()
     _sync(tmp_path, processor)
     assert _index_rows(tmp_path) == {"stable.txt": "", "edited.txt": ""}
     _set_description(tmp_path, "stable.txt", "Custom stable description")
