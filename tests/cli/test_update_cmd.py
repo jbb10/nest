@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from nest import __version__
 from nest.adapters.manifest import ManifestAdapter
 from nest.adapters.user_config import UserConfigAdapter
 from nest.cli import update_cmd
@@ -55,18 +56,39 @@ class FakeRemote:
         monkeypatch.setattr(update_cmd, "SubprocessRunnerAdapter", Runner)
 
 
-@pytest.fixture
-def remote(monkeypatch: pytest.MonkeyPatch) -> FakeRemote:
+def _save_installed(version: str) -> None:
     UserConfigAdapter().save(
         UserConfig(
             install=InstallConfig(
                 source=SOURCE,
-                installed_version="1.0.0",
+                installed_version=version,
                 installed_at=datetime(2024, 1, 1, tzinfo=UTC),
             )
         )
     )
+
+
+@pytest.fixture
+def remote(monkeypatch: pytest.MonkeyPatch) -> FakeRemote:
+    _save_installed("1.0.0")
     return FakeRemote(monkeypatch)
+
+
+def test_first_run_without_user_config_creates_the_default_and_checks_its_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = FakeRemote(monkeypatch)
+    assert UserConfigAdapter().load() is None
+
+    result = runner.invoke(app, ["update", "--check"])
+
+    assert "Created default configuration" in result.output
+    config = UserConfigAdapter().load()
+    assert config is not None
+    assert config.install.source == SOURCE
+    assert config.install.installed_version == __version__
+    assert remote.listed == [SOURCE]
+    assert remote.installs == []
 
 
 def _installed_version() -> str:
@@ -217,6 +239,29 @@ def test_update_offers_to_create_missing_agent_files_and_creates_them_when_accep
     agents = sorted((project / ".github" / "agents").iterdir())
     assert agents
     assert f"{len(agents)} agent files updated" in result.output
+
+
+def test_agent_migration_after_update_reports_up_to_date_then_replaces_a_stale_file(
+    remote: FakeRemote, project: Path
+) -> None:
+    runner.invoke(app, ["update", "--dir", str(project)], input="\ny\n")
+    agents = sorted((project / ".github" / "agents").iterdir())
+
+    _save_installed("1.0.0")
+    current = runner.invoke(app, ["update", "--dir", str(project)], input="\n")
+
+    assert current.exit_code == 0, current.output
+    assert "All agent files are up to date" in current.output
+    assert "Update agent files?" not in current.output
+
+    stale = agents[0]
+    stale.write_text("stale template\n", encoding="utf-8")
+    _save_installed("1.0.0")
+    outdated = runner.invoke(app, ["update", "--dir", str(project)], input="\ny\n")
+
+    assert outdated.exit_code == 0, outdated.output
+    assert f"Replace  {stale.name}" in outdated.output
+    assert stale.read_text(encoding="utf-8") != "stale template\n"
 
 
 def test_declining_agent_migration_leaves_project_unchanged(

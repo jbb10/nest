@@ -98,3 +98,9 @@ def test_parser_reads_table_skipping_header_malformed_rows_and_missing_markers()
         "notes.txt": "",
     }
     assert parse_index_descriptions("# Index\n\nSome content\n") == {}
+
+
+def test_index_that_cannot_be_read_reads_as_empty(tmp_path: Path) -> None:
+    (tmp_path / ".nest" / "00_MASTER_INDEX.md").mkdir(parents=True)
+
+    assert _service(tmp_path).read_index_content() == ""

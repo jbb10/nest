@@ -150,3 +150,15 @@ def test_missing_corrupt_or_malformed_hints_load_as_empty(tmp_path):
     for text in ("{{invalid yaml: [", "just_a_string"):
         hints_path.write_text(text, encoding="utf-8")
         assert service.load_previous_hints(hints_path) == {}
+
+
+def test_unreadable_path_yields_the_same_minimal_metadata(tmp_path: Path) -> None:
+    context = tmp_path / "_nest_context"
+    (context / "locked.md").mkdir(parents=True)
+
+    result = _service(tmp_path).extract_file_metadata(context / "locked.md", context)
+
+    assert result.path == "locked.md"
+    assert result.lines == 0
+    assert result.headings == []
+    assert result.content_hash == _extract(tmp_path, "empty.md", "").content_hash
