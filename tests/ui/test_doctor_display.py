@@ -1,9 +1,10 @@
 """Tests for doctor display helpers."""
 
+from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
-from unittest.mock import MagicMock
 
+import pytest
 from rich.console import Console
 
 from nest.services.doctor_service import (
@@ -13,11 +14,23 @@ from nest.services.doctor_service import (
     ModelStatus,
     ProjectReport,
     ProjectStatus,
+    RemediationReport,
+    RemediationResult,
 )
 from nest.ui.doctor_display import (
     display_doctor_report,
+    display_issue_summary,
+    display_remediation_report,
+    display_success_message,
     format_size,
 )
+
+
+def _render_with(render: Callable[[Console], None]) -> str:
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, color_system=None, width=120)
+    render(console)
+    return buffer.getvalue()
 
 
 def _render_report(
@@ -82,115 +95,128 @@ class TestDisplayEnvironmentReport:
         assert "nest config llm" in output
 
 
+def _env() -> EnvironmentReport:
+    return EnvironmentReport(
+        python=EnvironmentStatus("Python", "pass", "3.11.5"),
+        uv=EnvironmentStatus("uv", "pass", "0.4.12"),
+        nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
+    )
+
+
+def _models(
+    *, cached: bool, cache_status: str, size: int | None = None, suggestion: str | None = None
+) -> ModelReport:
+    return ModelReport(
+        models=ModelStatus(
+            cached=cached,
+            size_bytes=size,
+            cache_path=Path("/cache/docling/models"),
+            cache_status=cache_status,
+            suggestion=suggestion,
+        )
+    )
+
+
 class TestDisplayModelReport:
-    """Tests for model report display functionality."""
+    """The ML Models section reports cache state, size, path and the next action."""
 
-    def test_display_doctor_report_with_cached_models(self) -> None:
-        """Test display with model report showing cached models."""
-        console = Console(file=MagicMock(), force_terminal=True, width=120)
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
+    def test_cached_models_show_size_and_path(self) -> None:
+        output = _render_report(
+            _env(), _models(cached=True, cache_status="exists", size=1_800_000_000)
         )
 
-        model_report = ModelReport(
-            models=ModelStatus(
-                cached=True,
-                size_bytes=1_800_000_000,
-                cache_path=Path.home() / ".cache" / "docling" / "models",
-                cache_status="exists",
-            )
-        )
+        assert "ML Models" in output
+        assert "Models: cached" in output
+        assert "1.7 GB" in output
+        assert "/cache/docling/models" in output
+        assert "nest init" not in output
 
-        # Should not raise any exceptions
-        display_doctor_report(env_report, console, model_report)
-
-    def test_display_doctor_report_with_missing_models(self) -> None:
-        """Test display with model report showing models not cached."""
-        console = Console(file=MagicMock(), force_terminal=True, width=120)
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-
-        model_report = ModelReport(
-            models=ModelStatus(
+    @pytest.mark.parametrize("cache_status", ["not_created", "empty"])
+    def test_uncached_models_show_the_suggested_action(self, cache_status: str) -> None:
+        output = _render_report(
+            _env(),
+            _models(
                 cached=False,
-                size_bytes=None,
-                cache_path=Path.home() / ".cache" / "docling" / "models",
-                cache_status="not_created",
+                cache_status=cache_status,
                 suggestion="Run `nest init` to download models",
-            )
+            ),
         )
 
-        # Should not raise any exceptions
-        display_doctor_report(env_report, console, model_report)
+        assert "Models: not found" in output
+        assert "→ Run `nest init` to download models" in output
+        assert "/cache/docling/models" in output
 
-    def test_display_doctor_report_with_empty_cache(self) -> None:
-        """Test display with model report showing empty cache directory."""
-        console = Console(file=MagicMock(), force_terminal=True, width=120)
+    def test_missing_and_empty_caches_are_described_differently(self) -> None:
+        missing = _render_report(_env(), _models(cached=False, cache_status="not_created"))
+        empty = _render_report(_env(), _models(cached=False, cache_status="empty"))
 
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
+        assert missing != empty
+
+    def test_section_is_absent_without_a_model_report(self) -> None:
+        output = _render_report(_env(), None)
+
+        assert "ML Models" not in output
+        assert "Environment" in output
+
+
+class TestDisplayIssueSummary:
+    def test_singular_and_plural_numbered_lists(self) -> None:
+        single = _render_with(lambda c: display_issue_summary(["ML models not cached"], c))
+        plural = _render_with(
+            lambda c: display_issue_summary(["ML models not cached", "Agent files missing"], c)
         )
 
-        model_report = ModelReport(
-            models=ModelStatus(
-                cached=False,
-                size_bytes=None,
-                cache_path=Path.home() / ".cache" / "docling" / "models",
-                cache_status="empty",
-                suggestion="Run `nest init` to download models",
-            )
+        assert "1 issue found:" in single
+        assert "1. ML models not cached" in single
+        assert "nest doctor --fix" in single
+        assert "2 issues found:" in plural
+        assert "2. Agent files missing" in plural
+
+
+class TestDisplaySuccessMessage:
+    def test_fix_mode_adds_no_repairs_needed(self) -> None:
+        plain = _render_with(display_success_message)
+        fix = _render_with(lambda console: display_success_message(console, fix_mode=True))
+
+        assert "All systems operational" in plain
+        assert "No repairs needed" not in plain
+        assert "All systems operational" in fix
+        assert "No repairs needed" in fix
+
+
+class TestDisplayRemediationReport:
+    def test_successful_repairs_show_each_message(self) -> None:
+        report = RemediationReport(
+            [
+                RemediationResult("missing_folders", True, True, "Created folders: _nest_sources/"),
+                RemediationResult("missing_agent_file", True, True, "Agent file regenerated"),
+            ]
         )
 
-        # Should not raise any exceptions
-        display_doctor_report(env_report, console, model_report)
+        output = _render_with(lambda console: display_remediation_report(report, console))
 
+        assert "2 issues resolved" in output
+        assert "Created folders: _nest_sources/" in output
+        assert "Agent file regenerated" in output
 
-class TestDisplayDoctorReport:
-    """Tests for complete doctor report display."""
-
-    def test_display_doctor_report_with_model_report(self) -> None:
-        """Test display with both environment and model reports."""
-        console = Console(file=MagicMock(), force_terminal=True, width=120)
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
+    def test_failed_repair_shows_its_detail_and_counts(self) -> None:
+        report = RemediationReport(
+            [
+                RemediationResult("missing_folders", True, True, "Created folders"),
+                RemediationResult("corrupt_manifest", True, False, "Failed to rebuild manifest"),
+            ]
         )
 
-        model_report = ModelReport(
-            models=ModelStatus(
-                cached=True,
-                size_bytes=1_800_000_000,
-                cache_path=Path.home() / ".cache" / "docling" / "models",
-                cache_status="exists",
-            )
-        )
+        output = _render_with(lambda console: display_remediation_report(report, console))
 
-        # Should not raise any exceptions
-        display_doctor_report(env_report, console, model_report)
+        assert "Failed to rebuild manifest" in output
+        assert "2 attempted" in output
 
-    def test_display_doctor_report_without_model_report(self) -> None:
-        """Test display with only environment report (no model checker)."""
-        console = Console(file=MagicMock(), force_terminal=True, width=120)
+    def test_nothing_is_shown_when_no_repair_was_attempted(self) -> None:
+        declined = RemediationReport([RemediationResult("missing_folders", False, False, "no")])
 
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-
-        # Should not raise any exceptions
-        display_doctor_report(env_report, console, None)
+        assert _render_with(lambda c: display_remediation_report(declined, c)).strip() == ""
+        assert _render_with(lambda c: display_remediation_report(RemediationReport([]), c)) == ""
 
 
 class TestDisplayProjectReport:

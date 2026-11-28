@@ -1,388 +1,171 @@
-"""Unit tests for InitService."""
+"""InitService tests on a real project directory.
+
+Only the model downloader is substituted, because it reaches the network.
+"""
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 
-from conftest import (
-    MockAgentWriter,
-    MockFileSystem,
-    MockManifest,
-    MockModelDownloader,
-)
-from nest.core.exceptions import NestError
+from nest.adapters.filesystem import FileSystemAdapter
+from nest.adapters.manifest import ManifestAdapter
+from nest.agents.vscode_writer import VSCodeAgentWriter
+from nest.core.exceptions import ModelError, NestError
 from nest.core.models import Activity
-from nest.core.paths import AGENT_DIR, CONTEXT_TEXT_EXTENSIONS, SUPPORTED_EXTENSIONS
+from nest.core.paths import CONTEXT_TEXT_EXTENSIONS, SUPPORTED_EXTENSIONS
 from nest.services.init_service import InitService
 
 
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_calls_agent_writer(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
-) -> None:
-    """Test that InitService calls agent_writer.generate_all() with correct args."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
-    )
-    target_dir = Path("/project")
+class FakeModelDownloader:
+    """Model cache that reports a fixed state and can fail its download."""
 
-    service.execute(target_dir)
+    def __init__(self, *, cached: bool, failure: Exception | None = None) -> None:
+        self._cached = cached
+        self._failure = failure
+        self.downloads = 0
 
-    # Verify agent writer generate_all was called
-    assert len(mock_agent_writer.generated_all_dirs) == 1
-    output_dir = mock_agent_writer.generated_all_dirs[0]
-    assert output_dir == target_dir / AGENT_DIR
+    def are_models_cached(self) -> bool:
+        return self._cached
+
+    def download_if_needed(self, progress: bool = True) -> bool:
+        self.downloads += 1
+        if self._failure is not None:
+            raise self._failure
+        self._cached = True
+        return True
+
+    def get_cache_path(self) -> Path:
+        return Path("unused")
+
+    def get_cache_size(self) -> int:
+        return 0
+
+    def get_cache_status(self) -> str:
+        return "exists" if self._cached else "not_created"
 
 
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_strips_project_name_whitespace(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
-) -> None:
-    """Test that agent files are generated at the correct directory."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
+def _service(downloader: FakeModelDownloader) -> InitService:
+    filesystem = FileSystemAdapter()
+    return InitService(
+        filesystem=filesystem,
+        manifest=ManifestAdapter(),
+        agent_writer=VSCodeAgentWriter(filesystem=filesystem),
+        model_downloader=downloader,  # type: ignore[arg-type]
     )
 
-    service.execute(Path("/project"))
 
-    output_dir = mock_agent_writer.generated_all_dirs[0]
-    assert output_dir == Path("/project") / AGENT_DIR
+def _init(project: Path, *, cached: bool = True) -> FakeModelDownloader:
+    downloader = FakeModelDownloader(cached=cached)
+    _service(downloader).execute(project)
+    return downloader
 
 
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_rejects_existing_project(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest_exists: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
-) -> None:
-    """Test that existing project raises NestError."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest_exists,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
-    )
+def _active_lines(path: Path) -> list[str]:
+    return [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+
+
+def test_init_creates_structure_manifest_agents_and_git_files(tmp_path: Path) -> None:
+    downloader = _init(tmp_path)
+
+    assert list((tmp_path / "_nest_sources").iterdir()) == []
+    assert list((tmp_path / "_nest_context").iterdir()) == []
+    manifest = ManifestAdapter().load(tmp_path)
+    assert manifest.files == {}
+    agent = (tmp_path / ".github" / "agents" / "nest.agent.md").read_text(encoding="utf-8")
+    assert agent.startswith("---\nname: nest-master-coordinator\n")
+    assert ".nest/00_MASTER_INDEX.md" in agent
+    assert _active_lines(tmp_path / ".gitignore") == [".nest/errors.log"]
+    assert downloader.downloads == 0
+
+
+def test_init_refuses_an_existing_project_without_changing_it(tmp_path: Path) -> None:
+    _init(tmp_path)
+    tracked = [
+        tmp_path / ".nest" / "manifest.json",
+        tmp_path / ".gitignore",
+        tmp_path / ".gitattributes",
+        tmp_path / ".github" / "agents" / "nest.agent.md",
+    ]
+    before = {path: path.read_bytes() for path in tracked}
 
     with pytest.raises(NestError, match="already exists"):
-        service.execute(Path("/project"))
+        _init(tmp_path)
+
+    assert {path: path.read_bytes() for path in tracked} == before
 
 
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_creates_all_directories(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
+def test_init_writes_new_git_files_with_lf_and_every_supported_format(tmp_path: Path) -> None:
+    _init(tmp_path)
+
+    gitignore = (tmp_path / ".gitignore").read_bytes()
+    gitattributes = (tmp_path / ".gitattributes").read_bytes()
+    assert b"\r" not in gitignore
+    assert b"\r" not in gitattributes
+    lines = gitattributes.decode("utf-8").splitlines()
+    for ext in SUPPORTED_EXTENSIONS:
+        assert f"_nest_sources/**/*{ext} binary" in lines
+    for ext in CONTEXT_TEXT_EXTENSIONS:
+        assert f"_nest_sources/**/*{ext} text eol=lf" in lines
+        assert f"_nest_context/**/*{ext} text eol=lf" in lines
+    for ext in (".json", ".md", ".yaml"):
+        assert f".nest/**/*{ext} text eol=lf" in lines
+
+
+def test_init_preserves_existing_git_lines_and_does_not_duplicate_nest_entries(
+    tmp_path: Path,
 ) -> None:
-    """Test that InitService creates all required directories."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
+    (tmp_path / ".gitignore").write_text(
+        "*.pyc\n.nest/errors.log\n", encoding="utf-8", newline="\n"
     )
-    target_dir = Path("/project")
+    (tmp_path / ".gitattributes").write_text("*.jpg binary\n", encoding="utf-8", newline="\n")
 
-    service.execute(target_dir)
+    _init(tmp_path)
 
-    created_dirs = [str(d) for d in mock_filesystem.created_dirs]
-    assert str(target_dir / "_nest_sources") in created_dirs
-    assert str(target_dir / "_nest_context") in created_dirs
-    assert str(target_dir / ".github/agents") in created_dirs
-
-
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_creates_manifest(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
-) -> None:
-    """Test that InitService creates manifest."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
-    )
-
-    service.execute(Path("/project"))
-
-    assert len(mock_manifest.created_manifests) == 1
-    assert mock_manifest.created_manifests[0] == Path("/project")
+    ignore = (tmp_path / ".gitignore").read_text(encoding="utf-8")
+    assert ignore.splitlines()[0] == "*.pyc"
+    assert ignore.count(".nest/errors.log") == 1
+    attributes = (tmp_path / ".gitattributes").read_bytes()
+    assert b"\r" not in attributes
+    assert attributes.decode("utf-8").splitlines()[0] == "*.jpg binary"
+    assert attributes.count(b"_nest_sources/**/*.pdf binary") == 1
 
 
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_downloads_models_if_needed(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
-) -> None:
-    """Test that InitService calls model downloader during init."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
-    )
+def test_init_appends_to_git_files_without_a_trailing_newline(tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_bytes(b"*.pyc")
+    (tmp_path / ".gitattributes").write_bytes(b"*.jpg binary")
 
-    service.execute(Path("/project"))
+    _init(tmp_path)
 
-    assert mock_model_downloader.download_called is True
-    assert mock_model_downloader.download_progress is True
+    assert _active_lines(tmp_path / ".gitignore") == ["*.pyc", ".nest/errors.log"]
+    assert _active_lines(tmp_path / ".gitattributes")[0] == "*.jpg binary"
+    assert b"\r" not in (tmp_path / ".gitattributes").read_bytes()
 
 
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_skips_download_when_models_cached(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader_cached: MockModelDownloader,
-) -> None:
-    """Test that InitService skips download when models already cached."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader_cached,
-    )
+def test_init_reports_stages_and_downloads_only_when_models_are_missing(tmp_path: Path) -> None:
+    cached_stages: list[Activity] = []
+    cached = FakeModelDownloader(cached=True)
+    _service(cached).execute(tmp_path / "cached", activity_callback=cached_stages.append)
+    missing_stages: list[Activity] = []
+    missing = FakeModelDownloader(cached=False)
+    _service(missing).execute(tmp_path / "missing", activity_callback=missing_stages.append)
 
-    service.execute(Path("/project"))
-
-    # are_models_cached() returns True, so download_if_needed() should not be called
-    assert mock_model_downloader_cached.download_called is False
-
-
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_progress_output_sequence_cached(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader_cached: MockModelDownloader,
-) -> None:
-    """Test progress output when models are cached (AC2)."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader_cached,
-    )
-
-    activities: list[Activity] = []
-    service.execute(Path("/project"), activity_callback=activities.append)
-    assert [activity.stage for activity in activities] == ["scaffolding", "agents", "preparing"]
-
-
-@patch("nest.services.init_service.InitService._setup_gitattributes")
-@patch("nest.services.init_service.InitService._setup_gitignore")
-def test_init_service_progress_output_sequence_download(
-    mock_gitignore: MagicMock,
-    mock_gitattributes: MagicMock,
-    mock_filesystem: MockFileSystem,
-    mock_manifest: MockManifest,
-    mock_agent_writer: MockAgentWriter,
-    mock_model_downloader: MockModelDownloader,
-) -> None:
-    """Test progress output when models need download (AC2 - download path)."""
-    service = InitService(
-        filesystem=mock_filesystem,
-        manifest=mock_manifest,
-        agent_writer=mock_agent_writer,
-        model_downloader=mock_model_downloader,
-    )
-
-    activities: list[Activity] = []
-    service.execute(Path("/project"), activity_callback=activities.append)
-    assert [activity.stage for activity in activities] == [
+    assert [a.stage for a in cached_stages] == ["scaffolding", "agents", "preparing"]
+    assert cached.downloads == 0
+    assert [a.stage for a in missing_stages] == [
         "scaffolding",
         "agents",
         "preparing",
         "downloading",
     ]
+    assert missing.downloads == 1
 
 
-# ---- AC1: Gitignore only ignores .nest/errors.log ----
+def test_init_surfaces_a_model_download_failure(tmp_path: Path) -> None:
+    downloader = FakeModelDownloader(cached=False, failure=ModelError("network down"))
 
-
-class TestSetupGitignore:
-    """Tests for InitService._setup_gitignore() — AC1."""
-
-    def test_creates_gitignore_with_lf_newlines(self, tmp_path: Path) -> None:
-        """AC1: .gitignore writes pass newline='\n' explicitly."""
-        with patch(
-            "pathlib.Path.write_text",
-            autospec=True,
-            wraps=Path.write_text,
-        ) as mock_write_text:
-            InitService._setup_gitignore(tmp_path)
-
-        assert mock_write_text.call_args is not None
-        assert mock_write_text.call_args.kwargs["newline"] == "\n"
-
-    def test_creates_gitignore_with_only_errors_log(self, tmp_path: Path) -> None:
-        """AC1: New .gitignore contains only .nest/errors.log."""
-        InitService._setup_gitignore(tmp_path)
-
-        content = (tmp_path / ".gitignore").read_text(encoding="utf-8")
-        lines = [
-            line.strip()
-            for line in content.splitlines()
-            if line.strip() and not line.startswith("#")
-        ]
-        assert lines == [".nest/errors.log"]
-
-    def test_gitignore_does_not_ignore_nest_sources(self, tmp_path: Path) -> None:
-        """AC1: _nest_sources/ is NOT ignored."""
-        InitService._setup_gitignore(tmp_path)
-
-        content = (tmp_path / ".gitignore").read_text(encoding="utf-8")
-        assert "_nest_sources/" not in content
-
-    def test_gitignore_does_not_ignore_full_nest_dir(self, tmp_path: Path) -> None:
-        """AC1: .nest/ (full directory) is NOT ignored."""
-        InitService._setup_gitignore(tmp_path)
-
-        content = (tmp_path / ".gitignore").read_text(encoding="utf-8")
-        lines = [
-            line.strip()
-            for line in content.splitlines()
-            if line.strip() and not line.startswith("#")
-        ]
-        assert ".nest/" not in lines
-
-    def test_appends_to_existing_gitignore(self, tmp_path: Path) -> None:
-        """Entries appended to existing .gitignore without duplicates."""
-        gitignore = tmp_path / ".gitignore"
-        gitignore.write_text("*.pyc\n__pycache__/\n", encoding="utf-8")
-
-        InitService._setup_gitignore(tmp_path)
-
-        content = gitignore.read_text(encoding="utf-8")
-        assert "*.pyc" in content
-        assert ".nest/errors.log" in content
-
-    def test_does_not_duplicate_existing_entry(self, tmp_path: Path) -> None:
-        """Entries not duplicated when already present."""
-        gitignore = tmp_path / ".gitignore"
-        gitignore.write_text(".nest/errors.log\n", encoding="utf-8")
-
-        InitService._setup_gitignore(tmp_path)
-
-        content = gitignore.read_text(encoding="utf-8")
-        assert content.count(".nest/errors.log") == 1
-
-
-# ---- AC2: Gitattributes generation ----
-
-
-class TestSetupGitattributes:
-    """Tests for InitService._setup_gitattributes() — AC2."""
-
-    def test_creates_gitattributes_with_lf_newlines(self, tmp_path: Path) -> None:
-        """AC2: .gitattributes writes pass newline='\n' explicitly."""
-        with patch(
-            "pathlib.Path.write_text",
-            autospec=True,
-            wraps=Path.write_text,
-        ) as mock_write_text:
-            InitService._setup_gitattributes(tmp_path)
-
-        assert mock_write_text.call_args is not None
-        assert mock_write_text.call_args.kwargs["newline"] == "\n"
-
-    def test_creates_new_gitattributes(self, tmp_path: Path) -> None:
-        """AC2: Creates .gitattributes with binary and text eol=lf entries."""
-        InitService._setup_gitattributes(tmp_path)
-
-        content = (tmp_path / ".gitattributes").read_text(encoding="utf-8")
-        assert "_nest_sources/**/*.pdf binary" in content
-        assert "_nest_sources/**/*.docx binary" in content
-        assert "_nest_sources/**/*.png binary" in content
-        assert "_nest_sources/**/*.webp binary" in content
-        assert "_nest_sources/**/*.md text eol=lf" in content
-        assert "_nest_context/**/*.md text eol=lf" in content
-        assert ".nest/**/*.json text eol=lf" in content
-
-    def test_appends_to_existing_gitattributes(self, tmp_path: Path) -> None:
-        """AC2: Appends Nest entries when .gitattributes already exists."""
-        gitattributes = tmp_path / ".gitattributes"
-        gitattributes.write_text("*.jpg binary\n", encoding="utf-8")
-
-        InitService._setup_gitattributes(tmp_path)
-
-        content = gitattributes.read_text(encoding="utf-8")
-        assert "*.jpg binary" in content
-        assert "_nest_sources/**/*.pdf binary" in content
-
-    def test_idempotent_does_not_duplicate(self, tmp_path: Path) -> None:
-        """AC2: Running twice does not duplicate Nest entries."""
-        InitService._setup_gitattributes(tmp_path)
-        InitService._setup_gitattributes(tmp_path)
-
-        content = (tmp_path / ".gitattributes").read_text(encoding="utf-8")
-        assert content.count("_nest_sources/**/*.pdf binary") == 1
-
-    def test_contains_all_text_extensions(self, tmp_path: Path) -> None:
-        """AC2: All CONTEXT_TEXT_EXTENSIONS are covered."""
-        InitService._setup_gitattributes(tmp_path)
-
-        content = (tmp_path / ".gitattributes").read_text(encoding="utf-8")
-        for ext in CONTEXT_TEXT_EXTENSIONS:
-            assert f"_nest_sources/**/*{ext} text eol=lf" in content
-            assert f"_nest_context/**/*{ext} text eol=lf" in content
-
-    def test_contains_all_binary_extensions(self, tmp_path: Path) -> None:
-        """AC2: All binary document extensions are covered."""
-        InitService._setup_gitattributes(tmp_path)
-
-        content = (tmp_path / ".gitattributes").read_text(encoding="utf-8")
-        for ext in SUPPORTED_EXTENSIONS:
-            assert f"_nest_sources/**/*{ext} binary" in content
-
-    def test_contains_nest_metadata_entries(self, tmp_path: Path) -> None:
-        """AC2: .nest/ metadata entries are present."""
-        InitService._setup_gitattributes(tmp_path)
-
-        content = (tmp_path / ".gitattributes").read_text(encoding="utf-8")
-        assert ".nest/**/*.json text eol=lf" in content
-        assert ".nest/**/*.md text eol=lf" in content
-        assert ".nest/**/*.yaml text eol=lf" in content
+    with pytest.raises(ModelError, match="network down"):
+        _service(downloader).execute(tmp_path)
