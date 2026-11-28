@@ -20,7 +20,12 @@
 .PHONY: lint format-check format typecheck check-deps deptry test test-e2e test-all scan-secrets ci
 
 E2E_TIMEOUT ?= 60
-E2E_WORKERS ?= auto
+# Four workers match the 4 vCPU / 16 GB GitHub runners; each worker loads Docling
+# models, so more workers than cores add memory pressure without speedup.
+E2E_WORKERS ?= 4
+# Optional JUnit XML output path; CI sets it to publish per-test durations.
+JUNIT_DIR ?=
+PYTEST_REPORT = $(if $(JUNIT_DIR),--junitxml=$(JUNIT_DIR)/$(1).xml --durations=25,)
 
 lint:
 	uv run ruff check .
@@ -41,10 +46,10 @@ deptry:
 	uv run deptry src
 
 test:
-	uv run pytest tests/ --ignore=tests/e2e -n auto
+	uv run pytest tests/ --ignore=tests/e2e -n auto $(call PYTEST_REPORT,unit)
 
 test-e2e:
-	uv run pytest tests/e2e -m "e2e" -n $(E2E_WORKERS) --timeout=$(E2E_TIMEOUT)
+	uv run pytest tests/e2e -m "e2e" -n $(E2E_WORKERS) --timeout=$(E2E_TIMEOUT) $(call PYTEST_REPORT,e2e)
 
 test-all: test test-e2e
 

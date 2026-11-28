@@ -15,6 +15,8 @@ from typing import TypeVar
 
 import pytest
 
+from support.llm_environment import LLM_ENV_PREFIXES
+
 # ── Live LLM canary settings ───────────────────────────────────────────────────
 # Only tests marked `live_llm` reach a real provider. The endpoint and models are
 # fixed here; only the key comes from the environment. The key is captured at
@@ -165,19 +167,37 @@ def fresh_temp_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.fixture
-def initialized_project(fresh_temp_dir: Path) -> Path:
-    """Create an initialized Nest project.
+@pytest.fixture(scope="session")
+def pristine_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Initialize one credential-free project per worker session, never mutated.
 
-    Runs `nest init` in a fresh temp directory. Each test gets its own
-    initialized project for isolation. Init is fast (~5s) so this is
-    acceptable overhead for test reliability.
+    Tests receive copies through ``initialized_project``; nothing runs inside
+    this directory after the single ``nest init``. The scaffold holds no
+    absolute paths, so a copy is indistinguishable from a fresh init.
+    """
+    scaffold = tmp_path_factory.mktemp("pristine_project")
+    # Per-test isolation fixtures do not apply to session scope, so strip
+    # inherited LLM settings here.
+    with pytest.MonkeyPatch.context() as patch:
+        for name in list(os.environ):
+            if name.startswith(LLM_ENV_PREFIXES):
+                patch.delenv(name)
+        result = run_cli(["init"], cwd=scaffold)
+    assert result.exit_code == 0, f"Init failed: {result.stderr}"
+    return scaffold
+
+
+@pytest.fixture
+def initialized_project(pristine_project: Path, fresh_temp_dir: Path) -> Path:
+    """Return a private copy of a freshly initialized Nest project.
+
+    The copy lives in the test's own temp directory, so mutations (sources,
+    outputs, manifest) never reach the scaffold or another test.
 
     Returns:
         Path to the project directory (containing _nest_sources/, _nest_context/, etc.).
     """
-    result = run_cli(["init"], cwd=fresh_temp_dir)
-    assert result.exit_code == 0, f"Init failed: {result.stderr}"
+    shutil.copytree(pristine_project, fresh_temp_dir, dirs_exist_ok=True)
     return fresh_temp_dir
 
 

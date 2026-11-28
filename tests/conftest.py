@@ -21,11 +21,8 @@ import pytest
 
 from nest.adapters import user_config
 from nest.core.models import Manifest
+from support.llm_environment import LLM_ENV_PREFIXES
 from support.loopback_llm import LoopbackLLMServer
-
-# Environment variable prefixes that configure an LLM provider or carry
-# credentials. Ordinary tests never inherit them from the developer's shell or CI.
-LLM_ENV_PREFIXES = ("NEST_", "OPENAI_", "AZURE_OPENAI_")
 
 
 @pytest.fixture(autouse=True)
