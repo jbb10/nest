@@ -73,7 +73,7 @@ def test_output_directory_receives_a_mirrored_copy_of_text_files(tmp_path: Path)
     assert (docs / "notes.txt").read_bytes() == b"original notes\n"
 
 
-def test_explicit_hidden_file_is_converted_while_its_siblings_are_not_hidden_scanned(
+def test_explicitly_named_hidden_file_is_converted(
     tmp_path: Path,
 ) -> None:
     hidden = tmp_path / ".private.txt"

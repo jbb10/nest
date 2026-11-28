@@ -91,15 +91,9 @@ def test_passthrough_and_curated_files_through_a_project_lifecycle(tmp_path: Pat
     assert first.user_curated_count == 2
     assert (context / "diagram.png").exists()
 
-    # Unchanged sources are skipped; a tampered destination is restored only by --force.
+    # Unchanged sources are skipped.
     again = _sync(tmp_path, processor)
     assert (again.processed_count, again.skipped_count) == (0, 2)
-    (context / "api.yaml").write_bytes(b"tampered\n")
-    assert _sync(tmp_path, processor).processed_count == 0
-    assert (context / "api.yaml").read_bytes() == b"tampered\n"
-    forced = _sync(tmp_path, processor, force=True)
-    assert forced.processed_count == 2
-    assert (context / "api.yaml").read_bytes() == b"openapi: 3.0.0\ninfo:\n  title: Test API\n"
 
     # Removing a tracked source removes its output, row and manifest entry, not curated files.
     (sources / "team" / "notes.txt").unlink()

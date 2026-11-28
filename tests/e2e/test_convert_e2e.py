@@ -5,11 +5,12 @@ processing, in isolated temporary workspaces outside any Nest project.
 """
 
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
 
-from support.loopback_llm import DEFAULT_VISION_DESCRIPTION, LoopbackLLMServer
+from support.loopback_llm import DEFAULT_VISION_DESCRIPTION, LoopbackLLMServer, RecordedRequest
 
 from .conftest import run_cli, skip_without_docling
 
@@ -173,18 +174,34 @@ class TestConvertLLMOnlyE2E:
         assert "Preparing conversion models" not in result.stdout
         assert "Pages transcribed by the LLM: 1" in result.stdout
 
-    def test_llm_only_unreadable_page_fails_the_document(self, fresh_temp_dir: Path) -> None:
-        """A page the model reports as unreadable fails the document and writes nothing."""
-        _copy_fixture("notes.png", fresh_temp_dir / "notes.png")
+    def test_llm_only_unreadable_page_fails_the_whole_multipage_document(
+        self, fresh_temp_dir: Path
+    ) -> None:
+        """One unreadable page of a two-page PDF fails the document and writes nothing."""
+        from reportlab.pdfgen import canvas
 
-        with LoopbackLLMServer(vision_reply="NEST_UNREADABLE_PAGE") as server:
+        pdf = fresh_temp_dir / "two_pages.pdf"
+        sheet = canvas.Canvas(str(pdf))
+        for number in (1, 2):
+            sheet.drawString(72, 700, f"Page {number} of the report")
+            sheet.showPage()
+        sheet.save()
+        seen: list[str] = []
+        lock = threading.Lock()
+
+        def reply(request: RecordedRequest) -> str:
+            with lock:
+                seen.append(request.image_sha256 or "")
+                return "NEST_UNREADABLE_PAGE" if len(seen) == 2 else "# A readable page"
+
+        with LoopbackLLMServer(vision_reply=reply) as server:
             result = run_cli(
-                ["convert", "notes.png", "--llm-only"],
+                ["convert", "two_pages.pdf", "--llm-only"],
                 cwd=fresh_temp_dir,
                 env=server.env_vars(),
             )
 
         assert result.exit_code == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        assert server.call_count == 1
-        assert not (fresh_temp_dir / "notes.md").exists()
-        assert "could not read the page" in result.stdout + result.stderr
+        assert server.call_count >= 2
+        assert not (fresh_temp_dir / "two_pages.md").exists()
+        assert "could not read 1 of 2 pages" in " ".join((result.stdout + result.stderr).split())

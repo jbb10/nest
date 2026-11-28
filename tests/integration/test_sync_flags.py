@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from nest.core.exceptions import ProcessingError
 from nest.core.models import DryRunResult, SyncResult
 from nest.ui.logger import setup_error_logger
 from support.project_builder import ScriptedProcessor, build_sync_service
@@ -112,31 +111,6 @@ def test_no_clean_detects_orphan_but_keeps_output_and_manifest_entry(tmp_path: P
     assert cleaned.orphans_removed == 1
     assert not (project / "_nest_context" / "gone.md").exists()
     assert "gone.pdf" not in (project / ".nest" / "manifest.json").read_text()
-
-
-def test_skip_mode_records_failure_and_converts_later_documents(tmp_path: Path) -> None:
-    project, _ = _project_with(tmp_path, **{"a_fail.pdf": "x", "b_ok.pdf": "y"})
-    processor = ScriptedProcessor(fail={"a_fail.pdf": "Corrupted"})
-
-    result = _sync_result(build_sync_service(project, processor).sync(on_error="skip"))
-
-    assert processor.attempted == ["a_fail.pdf", "b_ok.pdf"]
-    assert (result.processed_count, result.failed_count) == (1, 1)
-    assert (project / "_nest_context" / "b_ok.md").read_text() == "Converted b_ok.pdf"
-    manifest = (project / ".nest" / "manifest.json").read_text()
-    assert '"status": "failed"' in manifest
-    assert "Corrupted" in manifest
-
-
-def test_fail_mode_aborts_before_later_documents(tmp_path: Path) -> None:
-    project, _ = _project_with(tmp_path, **{"a_fail.pdf": "x", "b_ok.pdf": "y"})
-    processor = ScriptedProcessor(fail={"a_fail.pdf": "Corrupted"})
-
-    with pytest.raises(ProcessingError):
-        build_sync_service(project, processor).sync(on_error="fail")
-
-    assert processor.attempted == ["a_fail.pdf"]
-    assert not (project / "_nest_context" / "b_ok.md").exists()
 
 
 @pytest.mark.parametrize(

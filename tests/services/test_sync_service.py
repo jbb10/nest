@@ -276,13 +276,17 @@ def test_default_mode_continues_after_failures_and_fail_mode_stops_after_recordi
 
     strict_project = _project(tmp_path / "strict", {"a_fail.pdf": "x", "b_ok.pdf": "y"})
     strict = ScriptedProcessor(crash={"a_fail.pdf": "First fails"})
-    with pytest.raises(ProcessingError):
+    with pytest.raises(ProcessingError, match="a_fail.pdf.*First fails") as raised:
         _sync(strict_project, strict, on_error="fail")
+    assert isinstance(raised.value.__cause__, RuntimeError)
     assert strict.attempted == ["a_fail.pdf"]
-    # Aborted before the commit: nothing is recorded, so both documents are still pending.
     assert not (strict_project / "_nest_context" / "b_ok.md").exists()
-    rediscovered = build_sync_service(strict_project, ScriptedProcessor()).discover()
-    assert sorted(f.path.name for f in rediscovered.new_files) == ["a_fail.pdf", "b_ok.pdf"]
+    # Both documents still need work: neither produced a prepared output.
+    pending = build_sync_service(strict_project, ScriptedProcessor()).discover()
+    assert {f.path.name for f in pending.new_files + pending.modified_files} == {
+        "a_fail.pdf",
+        "b_ok.pdf",
+    }
 
 
 def test_a_processor_skip_is_a_skipped_outcome_even_in_fail_mode(tmp_path: Path) -> None:
