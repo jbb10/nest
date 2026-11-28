@@ -53,14 +53,19 @@ class TestInitE2E:
         assert "nest_version" in manifest, "Manifest should contain nest_version"
         assert "files" in manifest, "Manifest should contain files"
 
-    def test_init_output_shows_success(self, fresh_temp_dir):
-        """Test that init displays success message."""
-        # Act
-        result = run_cli(["init"], cwd=fresh_temp_dir)
+    def test_second_init_is_refused_without_changing_the_project(self, fresh_temp_dir):
+        """Init reports success once, then refuses to touch an existing project."""
+        first = run_cli(["init"], cwd=fresh_temp_dir)
+        assert first.exit_code == 0, first.stderr
+        assert "initialized" in first.stdout.lower()
+        manifest = fresh_temp_dir / ".nest" / "manifest.json"
+        before = manifest.read_bytes()
 
-        # Assert
-        assert result.exit_code == 0
-        assert "initialized" in result.stdout.lower()
+        second = run_cli(["init"], cwd=fresh_temp_dir)
+
+        assert second.exit_code == 1, second.stdout + second.stderr
+        assert "already" in (second.stdout + second.stderr).lower()
+        assert manifest.read_bytes() == before
 
     def test_init_rejects_positional_argument(self, fresh_temp_dir):
         """Test that init rejects unexpected positional arguments."""
