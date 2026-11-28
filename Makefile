@@ -20,6 +20,7 @@
 .PHONY: lint format-check format typecheck check-deps deptry test test-e2e test-all scan-secrets ci
 
 E2E_TIMEOUT ?= 60
+E2E_WORKERS ?= auto
 
 lint:
 	uv run ruff check .
@@ -40,10 +41,10 @@ deptry:
 	uv run deptry src
 
 test:
-	uv run pytest tests/ -v --ignore=tests/e2e
+	uv run pytest tests/ --ignore=tests/e2e -n auto
 
 test-e2e:
-	uv run pytest -m "e2e" --timeout=$(E2E_TIMEOUT)
+	uv run pytest tests/e2e -m "e2e" -n $(E2E_WORKERS) --timeout=$(E2E_TIMEOUT)
 
 test-all: test test-e2e
 

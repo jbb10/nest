@@ -3,6 +3,7 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from nest.cli.config_cmd import _display_path, _mask_key
@@ -151,3 +152,29 @@ class TestConfigAiInteractive:
         assert 'export NEST_LLM_MODEL="my-deployment"' in content
         assert 'export NEST_LLM_API_KEY="azure-key-123"' in content
         assert "NEST_LLM_PROVIDER" not in content
+
+
+class TestConfigLLMDefaultsFromEnvironment:
+    """`nest config llm` offers the current environment values as defaults."""
+
+    def test_config_llm_prompts_default_to_current_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rc_path = tmp_path / ".zshrc"
+        monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://env.example/v1")
+        monkeypatch.setenv("NEST_LLM_MODEL", "env-model")
+        monkeypatch.setenv("NEST_LLM_API_KEY", "sk-env-key-1234")
+
+        with (
+            patch("nest.cli.config_cmd.ShellRCService.detect_shell", return_value="zsh"),
+            patch("nest.cli.config_cmd.ShellRCService.resolve_rc_path", return_value=rc_path),
+        ):
+            result = runner.invoke(app, ["config", "llm"], input="\n\n\n")
+
+        assert result.exit_code == 0
+        content = rc_path.read_text(encoding="utf-8")
+        assert 'export NEST_LLM_ENDPOINT="https://env.example/v1"' in content
+        assert 'export NEST_LLM_MODEL="env-model"' in content
+        assert 'export NEST_LLM_API_KEY="sk-env-key-1234"' in content
+        assert "1234" in result.output
+        assert "sk-env-key-1234" not in result.output

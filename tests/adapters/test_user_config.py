@@ -212,8 +212,10 @@ class TestConfigPath:
         adapter = UserConfigAdapter(config_dir=tmp_path)
         assert adapter.config_path() == tmp_path / "config.toml"
 
-    def test_default_config_path_uses_home(self) -> None:
+    def test_default_config_path_uses_home(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """AC #7: Default config path uses ~/.config/nest/config.toml."""
+        # Undo the autouse redirect of the default user configuration directory.
+        monkeypatch.undo()
         adapter = UserConfigAdapter()
         expected = Path.home() / ".config" / "nest" / "config.toml"
         assert adapter.config_path() == expected

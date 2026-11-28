@@ -139,7 +139,6 @@ class TestSyncE2E:
 
 
 @pytest.mark.e2e
-@pytest.mark.e2e
 class TestSyncStaleLLMConfigE2E:
     """Sync in a shell whose RC still exports the pre-rename NEST_AI_* variables."""
 
@@ -160,6 +159,7 @@ class TestSyncStaleLLMConfigE2E:
         assert "not configured (NEST_AI_* ignored; run 'nest config llm')" in result.stdout
 
 
+@pytest.mark.e2e
 class TestSyncContextTextFilesE2E:
     """E2E tests for non-Markdown text files in context indexing (Story 2.11)."""
 

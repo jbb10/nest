@@ -7,7 +7,6 @@ already recorded.
 All tests are gated by LLM API key availability.
 """
 
-import os
 from pathlib import Path
 
 import pytest
@@ -76,21 +75,8 @@ class TestLLMTransitionE2E:
         (sources_dir / "notes.txt").write_text(_SAMPLE_CONTENT_2)
 
         # --- First sync: WITHOUT LLM credentials ---
-        # Build a clean env that strips all LLM keys so the subprocess sees no LLM config.
-        # run_cli starts from os.environ.copy(), so we need to remove keys there temporarily.
-        llm_keys = (
-            "NEST_LLM_API_KEY",
-            "NEST_LLM_ENDPOINT",
-            "NEST_LLM_MODEL",
-            "NEST_API_KEY",
-            "NEST_BASE_URL",
-            "NEST_TEXT_MODEL",
-        )
-        saved = {k: os.environ.pop(k) for k in llm_keys if k in os.environ}
-        try:
-            first = run_cli(["sync"], cwd=project_dir)
-        finally:
-            os.environ.update(saved)
+        # The test environment carries no LLM configuration, so this sync has no provider.
+        first = run_cli(["sync"], cwd=project_dir)
         assert first.exit_code == 0, f"First sync failed: {first.stderr}\n{first.stdout}"
 
         glossary_path = project_dir / ".nest" / "glossary.md"

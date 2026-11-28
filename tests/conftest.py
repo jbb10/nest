@@ -17,13 +17,33 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
-from dotenv import load_dotenv
 
+from nest.adapters import user_config
 from nest.core.models import Manifest
 
-# Load environment variables from .env (if present) for local development.
-# CI provides these via repository secrets instead.
-load_dotenv()
+# Environment variable prefixes that configure an LLM provider or carry
+# credentials. Ordinary tests never inherit them from the developer's shell or CI.
+LLM_ENV_PREFIXES = ("NEST_", "OPENAI_", "AZURE_OPENAI_")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_llm_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove inherited LLM configuration so tests resolve no provider by default."""
+    for name in list(os.environ):
+        if name.startswith(LLM_ENV_PREFIXES):
+            monkeypatch.delenv(name)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point in-process user configuration at a temporary directory."""
+    monkeypatch.setattr(user_config, "CONFIG_DIR", tmp_path / "user-config")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test from its own temporary directory, never the repository checkout."""
+    monkeypatch.chdir(tmp_path)
 
 
 class MockFileSystem:
@@ -187,3 +207,30 @@ def mock_model_downloader() -> MockModelDownloader:
 def mock_model_downloader_cached() -> MockModelDownloader:
     """Provide a MockModelDownloader with models already cached."""
     return MockModelDownloader(models_cached=True)
+
+
+E2E_DIRECTORY = Path(__file__).parent / "e2e"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Require the e2e marker on exactly the tests under tests/e2e.
+
+    Runs before marker deselection, so an unmarked E2E test cannot silently drop
+    out of `-m e2e` and a marked test elsewhere cannot leak into it.
+    """
+    unmarked = [
+        item.nodeid
+        for item in items
+        if E2E_DIRECTORY in item.path.parents and item.get_closest_marker("e2e") is None
+    ]
+    misplaced = [
+        item.nodeid
+        for item in items
+        if E2E_DIRECTORY not in item.path.parents and item.get_closest_marker("e2e") is not None
+    ]
+    if unmarked or misplaced:
+        raise pytest.UsageError(
+            "e2e marker must be on every test under tests/e2e and nowhere else.\n"
+            f"Unmarked E2E tests: {unmarked}\nE2E-marked tests outside tests/e2e: {misplaced}"
+        )

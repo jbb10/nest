@@ -114,7 +114,8 @@ jobs:
   # Full e2e suite against real Docling. Requires ~2.5 GB of ML models, which we
   # cache between runs. Runs on all supported platforms (public repo = free).
   # windows needs UTF-8 mode for Rich.
-  # LLM-gated e2e tests use the shared test proxy configured in tests/e2e/conftest.py.
+  # Only the `live_llm` canaries reach the shared test proxy (key from NEST_LLM_API_KEY);
+  # every other test runs without LLM credentials. Tests run in parallel with pytest-xdist.
   e2e:
     name: E2E tests (${{ matrix.os }})
     strategy:

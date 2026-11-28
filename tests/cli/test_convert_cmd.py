@@ -425,3 +425,23 @@ class TestDisplayConvertSummary:
 
         full_output = "\n".join(lines)
         assert "sub/notes.txt" in full_output
+
+
+class TestCreateConvertServiceWithLLM:
+    """Composition of the convert service when an LLM is configured."""
+
+    def test_llm_only_succeeds_when_vision_model_configured(self) -> None:
+        from nest.adapters.llm_provider import LLMConfig
+        from nest.cli.convert_cmd import create_convert_service
+
+        config = LLMConfig(
+            api_key="test-key",
+            api_key_var="NEST_LLM_API_KEY",
+            endpoint="http://127.0.0.1:9/v1",
+            text_model="text-model",
+            vision_model="vision-model",
+        )
+
+        service = create_convert_service(llm_config=config, llm_only=True)
+
+        assert service is not None

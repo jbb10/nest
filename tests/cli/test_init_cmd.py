@@ -12,13 +12,13 @@ runner = CliRunner()
 
 
 @patch("nest.cli.init_cmd.create_init_service")
-def test_init_command_available_in_main_app(mock_create_service: MagicMock) -> None:
+def test_init_command_available_in_main_app(mock_create_service: MagicMock, tmp_path: Path) -> None:
     """Verify init command is available in main app."""
     # Mock service to avoid real file operations
     mock_service = MagicMock()
     mock_create_service.return_value = mock_service
 
-    result = runner.invoke(app, ["init"])
+    result = runner.invoke(app, ["init", "--dir", str(tmp_path)])
 
     # Command should execute (even if it fails, it means it's registered)
     assert result.exit_code in [0, 1]  # 0 = success, 1 = expected error
@@ -65,14 +65,14 @@ def test_init_dir_flag_works(mock_create_service: MagicMock, tmp_path: Path) -> 
 
 
 @patch("nest.cli.init_cmd.create_init_service")
-def test_init_error_already_exists(mock_create_service: MagicMock) -> None:
+def test_init_error_already_exists(mock_create_service: MagicMock, tmp_path: Path) -> None:
     """Verify error message format for existing project."""
     # Mock service to raise NestError
     mock_service = MagicMock()
     mock_service.execute.side_effect = NestError("Nest project already exists")
     mock_create_service.return_value = mock_service
 
-    result = runner.invoke(app, ["init"])
+    result = runner.invoke(app, ["init", "--dir", str(tmp_path)])
 
     # Should show error in What → Why → Action format
     assert result.exit_code == 1
@@ -83,14 +83,14 @@ def test_init_error_already_exists(mock_create_service: MagicMock) -> None:
 
 
 @patch("nest.cli.init_cmd.create_init_service")
-def test_init_error_model_download_failure(mock_create_service: MagicMock) -> None:
+def test_init_error_model_download_failure(mock_create_service: MagicMock, tmp_path: Path) -> None:
     """Verify error message format for model download failures."""
     # Mock service to raise ModelError
     mock_service = MagicMock()
     mock_service.execute.side_effect = ModelError("Network timeout after 3 retries")
     mock_create_service.return_value = mock_service
 
-    result = runner.invoke(app, ["init"])
+    result = runner.invoke(app, ["init", "--dir", str(tmp_path)])
 
     # Should show error in What → Why → Action format
     assert result.exit_code == 1

@@ -61,17 +61,17 @@ class TestSyncCommandFlags:
         result = runner.invoke(app, ["sync", "--help"])
         assert "default: skip" in result.output
 
-    def test_dry_run_flag_accepted(self) -> None:
+    def test_dry_run_flag_accepted(self, tmp_path: Path) -> None:
         """--dry-run flag should be parsed."""
         # Note: Will fail because no project exists, but flag should be parsed
-        result = runner.invoke(app, ["sync", "--dry-run"])
+        result = runner.invoke(app, ["sync", "--dry-run", "--dir", str(tmp_path)])
         # Check that it didn't fail due to flag parsing
         output = result.output
         assert "--dry-run" not in output or "error" not in output.lower()
 
-    def test_force_flag_accepted(self) -> None:
+    def test_force_flag_accepted(self, tmp_path: Path) -> None:
         """--force flag should be parsed."""
-        result = runner.invoke(app, ["sync", "--force"])
+        result = runner.invoke(app, ["sync", "--force", "--dir", str(tmp_path)])
         # Check that it didn't fail due to flag parsing
         output = result.output
         assert "--force" not in output or "error" not in output.lower()
@@ -541,3 +541,25 @@ class TestDisplaySyncSummaryVisionStats:
         service = create_sync_service(project_root, no_llm=True)
 
         assert not service.vision_enabled
+
+
+class TestCreateSyncServiceWithLLM:
+    """Composition of the sync service when an LLM is configured."""
+
+    def test_create_sync_service_with_llm_config_enables_vision(self, tmp_path: Path) -> None:
+        """An explicit LLM configuration with a vision model enables image description."""
+        from nest.adapters.llm_provider import LLMConfig
+        from nest.cli.sync_cmd import create_sync_service
+
+        (tmp_path / ".nest").mkdir()
+        config = LLMConfig(
+            api_key="test-key",
+            api_key_var="NEST_LLM_API_KEY",
+            endpoint="http://127.0.0.1:9/v1",
+            text_model="text-model",
+            vision_model="vision-model",
+        )
+
+        service = create_sync_service(tmp_path, llm_config=config)
+
+        assert service.vision_enabled
