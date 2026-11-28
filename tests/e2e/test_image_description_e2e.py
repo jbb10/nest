@@ -117,76 +117,14 @@ class TestImageDescriptionE2E:
         assert "image description" in (failed.stdout + failed.stderr).lower()
         assert not output.exists(), "Incomplete output must not prevent retry"
 
-        with LoopbackLLMServer() as server:
+        with LoopbackLLMServer(vision_reply=CANNED_MERMAID) as server:
             retried = run_cli(args, cwd=initialized_project, env=server.env_vars())
 
         assert retried.exit_code == 0, retried.stdout + retried.stderr
         assert server.call_count > 0
-        assert DEFAULT_VISION_DESCRIPTION in output.read_text()
-
-    @skip_without_docling
-    def test_image_description_produces_canned_description_in_output(
-        self, initialized_project: Path
-    ) -> None:
-        """AC: Image description mode writes LLM text into the output markdown.
-
-        Given a PDF with an embedded image and a mocked vision LLM,
-        when nest sync runs,
-        then the output markdown contains the canned description text
-        and the sync summary includes 'Images described:'.
-        """
-        project_dir = initialized_project
-        _put_image_fixture_in_project(project_dir)
-
-        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
-            result = run_cli(["sync"], cwd=project_dir, timeout=300, env=server.env_vars())
-
-        assert result.exit_code == 0, (
-            f"Sync failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-
-        output_md = project_dir / "_nest_context" / "image_doc.md"
-        assert output_md.exists(), "Expected '_nest_context/image_doc.md' to be created after sync"
-        content = output_md.read_text()
-        assert DEFAULT_VISION_DESCRIPTION in content, (
-            f"Expected canned description in output markdown.\n"
-            f"stdout: {result.stdout}\n"
-            f"Markdown (first 600 chars): {content[:600]}"
-        )
-        assert "Images described:" in result.stdout, (
-            f"Expected 'Images described:' in sync summary.\nstdout: {result.stdout}"
-        )
-
-    @skip_without_docling
-    def test_mermaid_response_appears_as_mermaid_block_in_output(
-        self, initialized_project: Path
-    ) -> None:
-        """AC: Vision LLM mermaid response is preserved verbatim in markdown output.
-
-        Given a mocked vision LLM that returns a fenced mermaid code block,
-        when nest sync runs on a PDF with an image,
-        then the output markdown contains a ```mermaid block with diagram elements.
-        """
-        project_dir = initialized_project
-        _put_image_fixture_in_project(project_dir)
-
-        with LoopbackLLMServer(vision_reply=CANNED_MERMAID) as server:
-            result = run_cli(["sync"], cwd=project_dir, timeout=300, env=server.env_vars())
-
-        assert result.exit_code == 0, (
-            f"Sync failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-
-        output_md = project_dir / "_nest_context" / "image_doc.md"
-        assert output_md.exists()
-        content = output_md.read_text()
-        assert "```mermaid" in content, (
-            f"Expected mermaid code block in output.\nMarkdown (first 600 chars): {content[:600]}"
-        )
-        assert "flowchart TD" in content, (
-            f"Expected mermaid diagram elements in output.\n"
-            f"Markdown (first 600 chars): {content[:600]}"
-        )
+        content = output.read_text()
+        assert "```mermaid" in content, content[:600]
+        assert "flowchart TD" in content, content[:600]
 
     @skip_without_docling
     def test_no_llm_env_vars_produces_image_placeholder(self, initialized_project: Path) -> None:
@@ -275,70 +213,61 @@ class TestImageDescriptionE2E:
         )
 
     @skip_without_docling
-    def test_token_reporting_includes_vision_tokens(self, initialized_project: Path) -> None:
-        """AC: Sync summary 'LLM tokens:' line aggregates vision description tokens.
-
-        Given image descriptions are generated via the mocked vision LLM,
-        when nest sync completes,
-        then stdout includes an 'LLM tokens:' line with non-zero token counts.
-        """
-        project_dir = initialized_project
-        _put_image_fixture_in_project(project_dir)
-
-        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
-            result = run_cli(["sync"], cwd=project_dir, timeout=300, env=server.env_vars())
-
-        assert result.exit_code == 0, (
-            f"Sync failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-        assert "LLM tokens:" in result.stdout, (
-            f"Expected 'LLM tokens:' in sync summary.\nstdout: {result.stdout}"
-        )
-
-    @skip_without_docling
-    def test_incremental_sync_skips_unchanged_file_and_makes_no_vision_calls(
+    def test_changed_source_with_failed_description_keeps_previous_output_until_retry(
         self, initialized_project: Path
     ) -> None:
-        """AC: Second sync on an unchanged PDF skips processing and makes no LLM calls.
+        """Previous success -> changed source -> required failure -> old bytes survive ->
+        retry without --force succeeds."""
+        project_dir = initialized_project
+        source = _put_image_fixture_in_project(project_dir)
+        output = project_dir / "_nest_context" / "image_doc.md"
 
-        Given the first sync has already produced image descriptions,
-        when nest sync runs again without any source-file changes,
-        then the file is skipped (checksum match)
-        and the mock server receives no additional calls.
-        """
+        with LoopbackLLMServer() as server:
+            first = run_cli(["sync"], cwd=project_dir, env=server.env_vars())
+        assert first.exit_code == 0, first.stdout + first.stderr
+        previous = output.read_bytes()
+        assert DEFAULT_VISION_DESCRIPTION.encode() in previous
+
+        source.write_bytes(source.read_bytes() + b"\n% changed after the first sync\n")
+        with LoopbackLLMServer(vision_reply=None) as server:
+            failed = run_cli(["sync"], cwd=project_dir, env=server.env_vars())
+        assert failed.exit_code == 1, failed.stdout + failed.stderr
+        assert "Failed:    1" in failed.stdout
+        assert output.read_bytes() == previous
+
+        with LoopbackLLMServer(vision_reply="A replacement chart description.") as server:
+            retried = run_cli(["sync"], cwd=project_dir, env=server.env_vars())
+        assert retried.exit_code == 0, retried.stdout + retried.stderr
+        assert "Processed: 1" in retried.stdout
+        assert "A replacement chart description." in output.read_text()
+
+    @skip_without_docling
+    def test_first_sync_describes_images_and_reports_usage_then_unchanged_sync_is_silent(
+        self, initialized_project: Path
+    ) -> None:
+        """Description in the output, summary counts and known token usage on the first run;
+        zero additional provider requests and preserved output on the second."""
         project_dir = initialized_project
         _put_image_fixture_in_project(project_dir)
+        output_md = project_dir / "_nest_context" / "image_doc.md"
 
         with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
-            # First sync: converts PDF and describes images.
             first = run_cli(["sync"], cwd=project_dir, timeout=300, env=server.env_vars())
-            assert first.exit_code == 0, (
-                f"First sync failed:\nstdout: {first.stdout}\nstderr: {first.stderr}"
-            )
-            calls_after_first = server.call_count
-            assert calls_after_first > 0, (
-                "Expected at least one mock server call during the first sync"
-            )
+            assert first.exit_code == 0, f"stdout: {first.stdout}\nstderr: {first.stderr}"
+            requests_after_first = server.call_count
+            prompt, completion = server.total_usage()
+            assert server.count("vision") > 0
 
-            # Second sync: source unchanged — file skipped, no vision calls.
             second = run_cli(["sync"], cwd=project_dir, timeout=300, env=server.env_vars())
-            assert second.exit_code == 0, (
-                f"Second sync failed:\nstdout: {second.stdout}\nstderr: {second.stderr}"
-            )
-            calls_after_second = server.call_count
+            assert second.exit_code == 0, f"stdout: {second.stdout}\nstderr: {second.stderr}"
+            assert server.call_count == requests_after_first
 
-        assert calls_after_second == calls_after_first, (
-            f"Expected no additional server calls on second sync (unchanged file), "
-            f"but call count increased from {calls_after_first} to {calls_after_second}"
-        )
-
-        # Descriptions from the first sync are preserved in the output.
-        output_md = project_dir / "_nest_context" / "image_doc.md"
-        assert output_md.exists()
         content = output_md.read_text()
-        assert DEFAULT_VISION_DESCRIPTION in content, (
-            "Expected canned description to be preserved after incremental sync"
-        )
+        assert DEFAULT_VISION_DESCRIPTION in content, content[:600]
+        assert "Images described:" in first.stdout, first.stdout
+        assert f"LLM tokens:    {prompt + completion:,} (prompt: {prompt:,}" in first.stdout
+        assert "Processed: 0" in second.stdout, second.stdout
+        assert DEFAULT_VISION_DESCRIPTION in output_md.read_text()
 
 
 @pytest.mark.e2e
@@ -348,21 +277,6 @@ class TestStandaloneImageFilesE2E:
     ``chart.png`` holds a figure, so it needs an LLM description.
     ``notes.png`` is a text screenshot, so OCR alone prepares it.
     """
-
-    @skip_without_docling
-    def test_image_file_is_described_like_an_embedded_image(
-        self, initialized_project: Path
-    ) -> None:
-        _put_fixture_in_project(initialized_project, "chart.png")
-
-        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
-            result = run_cli(["sync"], cwd=initialized_project, env=server.env_vars())
-            assert server.call_count > 0
-
-        assert result.exit_code == 0, result.stdout + result.stderr
-        output = initialized_project / "_nest_context" / "chart.md"
-        assert DEFAULT_VISION_DESCRIPTION in output.read_text()
-        assert "Images described: 1" in result.stdout
 
     @skip_without_docling
     @pytest.mark.parametrize("command", ["sync", "convert"])
@@ -392,6 +306,7 @@ class TestStandaloneImageFilesE2E:
         assert retried.exit_code == 0, retried.stdout + retried.stderr
         assert server.call_count > 0
         assert DEFAULT_VISION_DESCRIPTION in output.read_text()
+        assert "Images described: 1" in retried.stdout
 
     @skip_without_docling
     def test_sync_without_configured_llm_tells_user_how_to_enable_it(

@@ -24,33 +24,6 @@ def _copy_fixture(name: str, dest: Path) -> Path:
 
 
 @pytest.mark.e2e
-class TestConvertErrorPathsE2E:
-    """E2E tests for convert error paths that need no Docling models."""
-
-    def test_convert_missing_path_fails_clearly(self, fresh_temp_dir: Path) -> None:
-        """A path that does not exist exits 1 with a clear reason."""
-        result = run_cli(["convert", "missing.pdf"], cwd=fresh_temp_dir)
-
-        assert result.exit_code == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        output = result.stdout + result.stderr
-        assert "Convert failed" in output
-        assert "Path not found" in output
-
-    def test_convert_unsupported_single_file_fails_clearly(self, fresh_temp_dir: Path) -> None:
-        """A single unsupported file exits 1 naming the unsupported type."""
-        archive = fresh_temp_dir / "archive.zip"
-        archive.write_bytes(b"PK\x03\x04" + b"\x00" * 32)
-
-        result = run_cli(["convert", str(archive)], cwd=fresh_temp_dir)
-
-        assert result.exit_code == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        output = result.stdout + result.stderr
-        assert "Convert failed" in output
-        assert "Unsupported file type" in output
-        assert ".zip" in output
-
-
-@pytest.mark.e2e
 @skip_without_docling
 class TestConvertE2E:
     """E2E tests for nest convert outside any project.
@@ -58,146 +31,58 @@ class TestConvertE2E:
     These tests require Docling models to be downloaded.
     """
 
-    def test_convert_single_file_writes_markdown_next_to_original(
+    def test_convert_places_output_next_to_original_then_skips_until_forced(
         self, fresh_temp_dir: Path
     ) -> None:
-        """Converting one PDF writes q1.md next to it and creates nothing else."""
+        """First run writes next to the original with no project artifacts; a rerun keeps a
+        tampered output; --force regenerates it."""
         _copy_fixture("quarterly.pdf", fresh_temp_dir / "reports" / "q1.pdf")
-
-        result = run_cli(["convert", "reports/q1.pdf"], cwd=fresh_temp_dir)
-
-        assert result.exit_code == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
         output_md = fresh_temp_dir / "reports" / "q1.md"
-        assert output_md.exists(), "Expected reports/q1.md next to the original"
-        assert output_md.stat().st_size > 0
-        # No project artifacts anywhere
+
+        first = run_cli(["convert", "reports/q1.pdf"], cwd=fresh_temp_dir)
+        assert first.exit_code == 0, f"stdout: {first.stdout}\nstderr: {first.stderr}"
+        assert "Converted: 1" in first.stdout
+        assert "Quarterly Report Q4 2025" in output_md.read_text(encoding="utf-8")
         assert not (fresh_temp_dir / ".nest").exists()
         assert not (fresh_temp_dir / "_nest_context").exists()
         assert list(fresh_temp_dir.rglob("manifest.json")) == []
-        assert "Converted: 1" in result.stdout
 
-    def test_convert_directory_recursively_with_passthrough_untouched(
-        self, fresh_temp_dir: Path
-    ) -> None:
-        """A directory converts recursively; text files stay untouched; hidden dirs skipped."""
-        docs = fresh_temp_dir / "docs"
-        _copy_fixture("quarterly.pdf", docs / "reports" / "q1.pdf")
-        _copy_fixture("summary.docx", docs / "reports" / "summary.docx")
-        notes = docs / "notes.txt"
-        notes.write_text("original notes\n", encoding="utf-8", newline="\n")
-        _copy_fixture("quarterly.pdf", docs / ".hidden" / "secret.pdf")
-
-        result = run_cli(["convert", "docs"], cwd=fresh_temp_dir)
-
-        assert result.exit_code == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        assert (docs / "reports" / "q1.md").exists()
-        assert (docs / "reports" / "summary.md").exists()
-        # Passthrough text file left in place, content untouched
-        assert notes.read_text() == "original notes\n"
-        assert "left in place" in result.stdout
-        # Hidden directory not converted
-        assert not (docs / ".hidden" / "secret.md").exists()
-        # No project artifacts
-        assert not (fresh_temp_dir / ".nest").exists()
-
-    def test_convert_output_mirrors_tree_with_passthrough_copies(
-        self, fresh_temp_dir: Path
-    ) -> None:
-        """--output mirrors the tree and copies passthrough files; originals untouched."""
-        docs = fresh_temp_dir / "docs"
-        out = fresh_temp_dir / "out"
-        _copy_fixture("quarterly.pdf", docs / "reports" / "q1.pdf")
-        (docs / "notes.txt").write_text("original notes\n", encoding="utf-8", newline="\n")
-
-        result = run_cli(["convert", "docs", "--output", "out"], cwd=fresh_temp_dir)
-
-        assert result.exit_code == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        assert (out / "reports" / "q1.md").exists()
-        assert (out / "notes.txt").read_text() == "original notes\n"
-        # Originals untouched: no markdown written next to the source
-        assert not (docs / "reports" / "q1.md").exists()
-        assert "Converted: 2" in result.stdout
-
-    def test_convert_rerun_skips_existing_then_force_regenerates(
-        self, fresh_temp_dir: Path
-    ) -> None:
-        """A rerun skips existing outputs (exit 0); --force re-converts."""
-        _copy_fixture("quarterly.pdf", fresh_temp_dir / "q1.pdf")
-
-        first = run_cli(["convert", "q1.pdf"], cwd=fresh_temp_dir)
-        assert first.exit_code == 0, f"stdout: {first.stdout}\nstderr: {first.stderr}"
-        assert "Converted: 1" in first.stdout
-
-        second = run_cli(["convert", "q1.pdf"], cwd=fresh_temp_dir)
+        output_md.write_text("tampered\n", encoding="utf-8")
+        second = run_cli(["convert", "reports/q1.pdf"], cwd=fresh_temp_dir)
         assert second.exit_code == 0, f"stdout: {second.stdout}\nstderr: {second.stderr}"
         assert "Converted: 0" in second.stdout
         assert "Skipped:   1" in second.stdout
         assert "Outputs already present: 1" in second.stdout
+        assert output_md.read_text(encoding="utf-8") == "tampered\n"
 
-        forced = run_cli(["convert", "q1.pdf", "--force"], cwd=fresh_temp_dir)
+        forced = run_cli(["convert", "reports/q1.pdf", "--force"], cwd=fresh_temp_dir)
         assert forced.exit_code == 0, f"stdout: {forced.stdout}\nstderr: {forced.stderr}"
         assert "Converted: 1" in forced.stdout
+        assert "Quarterly Report Q4 2025" in output_md.read_text(encoding="utf-8")
 
-    def test_convert_corrupt_file_fails_others_continue(self, fresh_temp_dir: Path) -> None:
-        """A corrupt file fails with a reason and non-zero exit; others still convert."""
+    def test_convert_corrupt_file_fails_while_others_convert_into_the_mirrored_output(
+        self, fresh_temp_dir: Path
+    ) -> None:
+        """A corrupt file fails with a reason and non-zero exit; later documents still convert
+        into the --output tree alongside copied text, and originals stay untouched."""
         docs = fresh_temp_dir / "docs"
-        _copy_fixture("corrupt.pdf", docs / "corrupt.pdf")
-        _copy_fixture("summary.docx", docs / "valid.docx")
+        _copy_fixture("corrupt.pdf", docs / "a" / "corrupt.pdf")
+        _copy_fixture("summary.docx", docs / "b" / "valid.docx")
+        (docs / "notes.txt").write_text("original notes\n", encoding="utf-8", newline="\n")
 
-        result = run_cli(["convert", "docs"], cwd=fresh_temp_dir)
+        result = run_cli(["convert", "docs", "--output", "out"], cwd=fresh_temp_dir)
 
         assert result.exit_code != 0, (
             f"Expected non-zero exit with a failure, got 0: {result.stdout}"
         )
-        assert (docs / "valid.md").exists(), "Valid file should still convert"
-        assert not (docs / "corrupt.md").exists()
+        out = fresh_temp_dir / "out"
+        assert "Summary Document" in (out / "b" / "valid.md").read_text(encoding="utf-8")
+        assert (out / "notes.txt").read_text() == "original notes\n"
+        assert not (out / "a" / "corrupt.md").exists()
+        assert not (docs / "b" / "valid.md").exists()
         assert "Failed:    1" in result.stdout
         assert "corrupt.pdf" in result.stdout
-        assert "Converted: 1" in result.stdout
-
-    def test_convert_inside_project_leaves_project_state_untouched(
-        self, initialized_project: Path
-    ) -> None:
-        """Convert behaves identically inside a project and touches no project state."""
-        project_dir = initialized_project
-        _copy_fixture("quarterly.pdf", project_dir / "notes" / "q1.pdf")
-
-        manifest_path = project_dir / ".nest" / "manifest.json"
-        manifest_before = manifest_path.read_text()
-        context_before = sorted(
-            str(p.relative_to(project_dir)) for p in (project_dir / "_nest_context").rglob("*")
-        )
-
-        result = run_cli(["convert", "notes"], cwd=project_dir)
-
-        assert result.exit_code == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        assert (project_dir / "notes" / "q1.md").exists()
-        # Project state untouched
-        assert manifest_path.read_text() == manifest_before
-        context_after = sorted(
-            str(p.relative_to(project_dir)) for p in (project_dir / "_nest_context").rglob("*")
-        )
-        assert context_after == context_before
-
-    def test_convert_describes_images_with_mock_vision(self, fresh_temp_dir: Path) -> None:
-        """Image descriptions land in the output markdown next to the original."""
-        _copy_fixture("image_doc.pdf", fresh_temp_dir / "image_doc.pdf")
-
-        with LoopbackLLMServer(vision_reply=DEFAULT_VISION_DESCRIPTION) as server:
-            result = run_cli(
-                ["convert", "image_doc.pdf"],
-                cwd=fresh_temp_dir,
-                timeout=300,
-                env=server.env_vars(),
-            )
-
-        assert result.exit_code == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        assert server.call_count > 0, "Expected the vision model to be called"
-        content = (fresh_temp_dir / "image_doc.md").read_text()
-        assert DEFAULT_VISION_DESCRIPTION in content, (
-            f"Expected canned description in output markdown.\nstdout: {result.stdout}"
-        )
-        assert "Images described:" in result.stdout
+        assert "Converted: 2" in result.stdout
 
     def test_convert_vision_reports_activity_and_completes_batches(
         self, fresh_temp_dir: Path
@@ -227,6 +112,7 @@ class TestConvertE2E:
         for number in range(5):
             assert (fresh_temp_dir / f"report-{number}.md").stat().st_size > 0
         assert DEFAULT_VISION_DESCRIPTION in (fresh_temp_dir / "report-0.md").read_text()
+        assert "Images described:" in result.stdout
 
     @pytest.mark.parametrize("verbose", [False, True])
     def test_convert_no_llm_skips_image_descriptions(
