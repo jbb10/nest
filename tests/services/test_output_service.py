@@ -1,318 +1,112 @@
-"""Tests for output mirror service.
+"""OutputMirrorService tests on a real filesystem.
 
-Tests the OutputMirrorService which orchestrates directory-preserving
-document processing, routing files by extension.
+The Docling processor is replaced by a small writer because conversion itself
+is covered by the native E2E tests; routing, path mirroring and passthrough
+copying run for real.
 """
 
 from pathlib import Path
-from unittest.mock import Mock
 
-from nest.adapters.protocols import DocumentProcessorProtocol, FileSystemProtocol
+import pytest
+
+from nest.adapters.filesystem import FileSystemAdapter
+from nest.adapters.passthrough_processor import PassthroughProcessor
 from nest.core.models import ProcessingResult
 from nest.services.output_service import OutputMirrorService
 
 
-class TestOutputMirrorService:
-    """Tests for OutputMirrorService class."""
+class WritingConverter:
+    """Stand-in converter that writes markdown at the requested output path."""
 
-    def test_process_file_computes_correct_output_path(self) -> None:
-        """AC #1: Verify output path mirrors source structure."""
-        # Arrange
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_fs.compute_output_path.return_value = Path("/out/sub/file.md")
+    def __init__(self, *, fail_with: str | None = None) -> None:
+        self.fail_with = fail_with
+        self.calls: list[tuple[Path, Path]] = []
 
-        mock_processor = Mock(spec=DocumentProcessorProtocol)
-        mock_processor.process.return_value = ProcessingResult(
-            source_path=Path("/in/sub/file.pdf"),
-            status="success",
-            output_path=Path("/out/sub/file.md"),
-        )
-
-        service = OutputMirrorService(mock_fs, mock_processor)
-
-        # Act
-        service.process_file(
-            source=Path("/in/sub/file.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Assert
-        mock_fs.compute_output_path.assert_called_once_with(
-            Path("/in/sub/file.pdf"),
-            Path("/in"),
-            Path("/out"),
-        )
-
-    def test_process_file_calls_processor_with_correct_paths(self) -> None:
-        """Verify processor receives source and computed output path."""
-        # Arrange
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_fs.compute_output_path.return_value = Path("/out/contracts/alpha.md")
-
-        mock_processor = Mock(spec=DocumentProcessorProtocol)
-        mock_processor.process.return_value = ProcessingResult(
-            source_path=Path("/in/contracts/alpha.pdf"),
-            status="success",
-            output_path=Path("/out/contracts/alpha.md"),
-        )
-
-        service = OutputMirrorService(mock_fs, mock_processor)
-
-        # Act
-        service.process_file(
-            source=Path("/in/contracts/alpha.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Assert
-        mock_processor.process.assert_called_once_with(
-            Path("/in/contracts/alpha.pdf"),
-            Path("/out/contracts/alpha.md"),
-        )
-
-    def test_process_file_returns_processor_result(self) -> None:
-        """Verify service returns the ProcessingResult from processor."""
-        # Arrange
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_fs.compute_output_path.return_value = Path("/out/doc.md")
-
-        expected_result = ProcessingResult(
-            source_path=Path("/in/doc.pdf"),
-            status="success",
-            output_path=Path("/out/doc.md"),
-        )
-        mock_processor = Mock(spec=DocumentProcessorProtocol)
-        mock_processor.process.return_value = expected_result
-
-        service = OutputMirrorService(mock_fs, mock_processor)
-
-        # Act
-        result = service.process_file(
-            source=Path("/in/doc.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Assert
-        assert result is expected_result
-        assert result.status == "success"
-
-    def test_process_file_handles_failed_processing(self) -> None:
-        """Verify failed processing results are passed through."""
-        # Arrange
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_fs.compute_output_path.return_value = Path("/out/corrupt.md")
-
-        failed_result = ProcessingResult(
-            source_path=Path("/in/corrupt.pdf"),
-            status="failed",
-            output_path=None,
-            error="Password protected",
-        )
-        mock_processor = Mock(spec=DocumentProcessorProtocol)
-        mock_processor.process.return_value = failed_result
-
-        service = OutputMirrorService(mock_fs, mock_processor)
-
-        # Act
-        result = service.process_file(
-            source=Path("/in/corrupt.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Assert
-        assert result.status == "failed"
-        assert result.error == "Password protected"
-
-    def test_process_file_with_deeply_nested_source(self) -> None:
-        """Verify deeply nested paths are handled correctly."""
-        # Arrange
-        mock_fs = Mock(spec=FileSystemProtocol)
-        deep_output = Path("/out/a/b/c/d/file.md")
-        mock_fs.compute_output_path.return_value = deep_output
-
-        mock_processor = Mock(spec=DocumentProcessorProtocol)
-        mock_processor.process.return_value = ProcessingResult(
-            source_path=Path("/in/a/b/c/d/file.pdf"),
-            status="success",
-            output_path=deep_output,
-        )
-
-        service = OutputMirrorService(mock_fs, mock_processor)
-
-        # Act
-        result = service.process_file(
-            source=Path("/in/a/b/c/d/file.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Assert
-        assert result.output_path == deep_output
-
-    def test_process_file_overwrites_existing_output(self) -> None:
-        """AC #3: Verify existing files are overwritten (processor behavior)."""
-        # Arrange
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_fs.compute_output_path.return_value = Path("/out/modified.md")
-
-        # Processor returns success - indicating file was written (overwritten)
-        mock_processor = Mock(spec=DocumentProcessorProtocol)
-        mock_processor.process.return_value = ProcessingResult(
-            source_path=Path("/in/modified.pdf"),
-            status="success",
-            output_path=Path("/out/modified.md"),
-        )
-
-        service = OutputMirrorService(mock_fs, mock_processor)
-
-        # Act - simulate re-processing after modification
-        result = service.process_file(
-            source=Path("/in/modified.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Assert - processor was called (would overwrite existing file)
-        mock_processor.process.assert_called_once()
-        assert result.status == "success"
+    def process(self, source: Path, output: Path) -> ProcessingResult:
+        self.calls.append((source, output))
+        if self.fail_with is not None:
+            return ProcessingResult(source_path=source, status="failed", error=self.fail_with)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(f"# Converted from {source.name}", encoding="utf-8")
+        return ProcessingResult(source_path=source, status="success", output_path=output)
 
 
-class TestOutputMirrorServicePassthrough:
-    """Tests for passthrough routing in OutputMirrorService."""
+@pytest.fixture
+def dirs(tmp_path: Path) -> tuple[Path, Path]:
+    sources = tmp_path / "_nest_sources"
+    sources.mkdir()
+    return sources, tmp_path / "_nest_context"
 
-    def test_routes_txt_to_passthrough_processor(self) -> None:
-        """AC2: .txt files are routed to passthrough processor."""
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_docling = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough.process.return_value = ProcessingResult(
-            source_path=Path("/in/notes.txt"),
-            status="success",
-            output_path=Path("/out/notes.txt"),
-        )
 
-        service = OutputMirrorService(mock_fs, mock_docling, mock_passthrough)
+def _service(converter: WritingConverter, *, passthrough: bool = True) -> OutputMirrorService:
+    return OutputMirrorService(
+        FileSystemAdapter(), converter, PassthroughProcessor() if passthrough else None
+    )
 
-        result = service.process_file(
-            source=Path("/in/notes.txt"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
 
-        assert result.status == "success"
-        assert result.output_path == Path("/out/notes.txt")
-        mock_passthrough.process.assert_called_once()
-        mock_docling.process.assert_not_called()
-        mock_fs.compute_output_path.assert_not_called()
+def test_converted_documents_are_mirrored_with_an_md_suffix(
+    dirs: tuple[Path, Path],
+) -> None:
+    sources, context = dirs
+    source = sources / "contracts" / "2024" / "alpha.final.pdf"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"pdf")
+    root_level = sources / "root.docx"
+    root_level.write_bytes(b"docx")
+    converter = WritingConverter()
+    service = _service(converter)
 
-    def test_routes_yaml_to_passthrough_processor(self) -> None:
-        """AC2: .yaml files are routed to passthrough processor."""
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_docling = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough.process.return_value = ProcessingResult(
-            source_path=Path("/in/config.yaml"),
-            status="success",
-            output_path=Path("/in/config.yaml"),
-        )
+    first = service.process_file(source, sources, context)
+    top = service.process_file(root_level, sources, context)
+    expected = context / "contracts" / "2024" / "alpha.final.md"
 
-        service = OutputMirrorService(mock_fs, mock_docling, mock_passthrough)
+    assert first.status == "success"
+    assert top.output_path == context / "root.md"
+    assert first.output_path == expected
+    assert converter.calls[0] == (source, expected)
 
-        service.process_file(
-            source=Path("/in/config.yaml"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
 
-        mock_passthrough.process.assert_called_once()
-        mock_docling.process.assert_not_called()
+@pytest.mark.parametrize("name", ["notes.txt", "config.yaml", "readme.md"])
+def test_text_files_are_copied_unchanged_to_the_mirrored_path_without_conversion(
+    dirs: tuple[Path, Path], name: str
+) -> None:
+    sources, context = dirs
+    source = sources / "team" / name
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"line one\r\nline two\n")
+    converter = WritingConverter()
 
-    def test_routes_md_to_passthrough_processor(self) -> None:
-        """AC2: .md files are routed to passthrough processor."""
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_docling = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough.process.return_value = ProcessingResult(
-            source_path=Path("/in/readme.md"),
-            status="success",
-            output_path=Path("/out/readme.md"),
-        )
+    result = _service(converter).process_file(source, sources, context)
 
-        service = OutputMirrorService(mock_fs, mock_docling, mock_passthrough)
+    assert result.status == "success"
+    assert result.output_path == context / "team" / name
+    assert (context / "team" / name).read_bytes() == b"line one\r\nline two\n"
+    assert converter.calls == []
 
-        service.process_file(
-            source=Path("/in/readme.md"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
 
-        mock_passthrough.process.assert_called_once()
-        mock_docling.process.assert_not_called()
+def test_a_text_file_fails_when_no_passthrough_processor_is_configured(
+    dirs: tuple[Path, Path],
+) -> None:
+    sources, context = dirs
+    source = sources / "notes.txt"
+    source.write_text("x", encoding="utf-8")
 
-    def test_routes_pdf_to_docling_processor(self) -> None:
-        """AC2: .pdf files are routed to Docling processor."""
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_fs.compute_output_path.return_value = Path("/out/report.md")
-        mock_docling = Mock(spec=DocumentProcessorProtocol)
-        mock_docling.process.return_value = ProcessingResult(
-            source_path=Path("/in/report.pdf"),
-            status="success",
-            output_path=Path("/out/report.md"),
-        )
-        mock_passthrough = Mock(spec=DocumentProcessorProtocol)
+    result = _service(WritingConverter(), passthrough=False).process_file(source, sources, context)
 
-        service = OutputMirrorService(mock_fs, mock_docling, mock_passthrough)
+    assert result.status == "failed"
+    assert "not configured" in (result.error or "")
+    assert not context.exists()
 
-        result = service.process_file(
-            source=Path("/in/report.pdf"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
 
-        assert result.status == "success"
-        mock_docling.process.assert_called_once()
-        mock_passthrough.process.assert_not_called()
-        mock_fs.compute_output_path.assert_called_once()
+def test_conversion_failure_is_returned_and_writes_nothing(dirs: tuple[Path, Path]) -> None:
+    sources, context = dirs
+    source = sources / "bad.pdf"
+    source.write_bytes(b"corrupt")
 
-    def test_passthrough_preserves_subdirectory(self) -> None:
-        """AC3: Passthrough preserves subdirectory structure."""
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_docling = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough = Mock(spec=DocumentProcessorProtocol)
-        mock_passthrough.process.return_value = ProcessingResult(
-            source_path=Path("/in/team/notes.txt"),
-            status="success",
-            output_path=Path("/out/team/notes.txt"),
-        )
+    result = _service(WritingConverter(fail_with="Corrupt PDF")).process_file(
+        source, sources, context
+    )
 
-        service = OutputMirrorService(mock_fs, mock_docling, mock_passthrough)
-
-        service.process_file(
-            source=Path("/in/team/notes.txt"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        # Verify passthrough was called with correct output path
-        call_args = mock_passthrough.process.call_args
-        assert call_args[0][1] == Path("/out/team/notes.txt")
-
-    def test_no_passthrough_processor_returns_failure(self) -> None:
-        """Missing passthrough processor returns failure for text files."""
-        mock_fs = Mock(spec=FileSystemProtocol)
-        mock_docling = Mock(spec=DocumentProcessorProtocol)
-
-        service = OutputMirrorService(mock_fs, mock_docling, passthrough_processor=None)
-
-        result = service.process_file(
-            source=Path("/in/notes.txt"),
-            raw_dir=Path("/in"),
-            output_dir=Path("/out"),
-        )
-
-        assert result.status == "failed"
-        assert "not configured" in result.error
+    assert result.status == "failed"
+    assert result.error == "Corrupt PDF"
+    assert not context.exists()

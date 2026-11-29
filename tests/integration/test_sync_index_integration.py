@@ -1,100 +1,180 @@
+"""Sync against a real project directory: passthrough, curated files, hints and index.
+
+Only the document processor is fake. Everything else is the real service graph, so
+assertions are about persisted bytes, manifest entries and index rows.
+"""
+
+import json
 from pathlib import Path
-from unittest.mock import Mock
 
-from nest.adapters.file_discovery import FileDiscoveryAdapter
-from nest.adapters.filesystem import FileSystemAdapter
-from nest.adapters.manifest import ManifestAdapter
-from nest.adapters.protocols import DocumentProcessorProtocol
-from nest.core.models import ProcessingResult
-from nest.services.discovery_service import DiscoveryService
-from nest.services.index_service import IndexService
-from nest.services.manifest_service import ManifestService
-from nest.services.metadata_service import MetadataExtractorService
-from nest.services.orphan_service import OrphanService
-from nest.services.output_service import OutputMirrorService
-from nest.services.sync_service import SyncService
+import yaml
+
+from nest.core.models import SyncResult
+from nest.services.index_service import parse_index_descriptions
+from support.project_builder import ScriptedProcessor, build_sync_service
 
 
-def test_sync_generates_index_end_to_end(tmp_path: Path):
-    # Setup directories (Use tmp_path directly as root to avoid nesting issues or path confusion)
-    project_root = tmp_path
-    raw = project_root / "_nest_sources"
-    raw.mkdir()
-    processed_context = project_root / "_nest_context"
-    # processed_context not created yet
+def _sync(project: Path, processor: ScriptedProcessor, **options: bool) -> SyncResult:
+    result = build_sync_service(project, processor).sync(**options)
+    assert isinstance(result, SyncResult)
+    return result
 
-    # Create a file
-    (raw / "contracts").mkdir()
-    (raw / "contracts" / "doc.pdf").write_bytes(b"content")
 
-    # Wire up services
-    fs_adapter = FileSystemAdapter()
-    manifest_adapter = ManifestAdapter()
-    discovery_adapter = FileDiscoveryAdapter()
+def _index_rows(project: Path) -> dict[str, str]:
+    """Description by indexed relative path."""
+    return parse_index_descriptions((project / ".nest" / "00_MASTER_INDEX.md").read_text())
 
-    # Create initial manifest
-    manifest_adapter.create(project_root)
 
-    manifest_service = ManifestService(
-        manifest=manifest_adapter,
-        project_root=project_root,
-        raw_inbox=raw,
-        output_dir=processed_context,
-    )
+def _manifest_files(project: Path) -> dict[str, dict[str, object]]:
+    return json.loads((project / ".nest" / "manifest.json").read_text())["files"]
 
-    discovery_service = DiscoveryService(
-        file_discovery=discovery_adapter, manifest=manifest_adapter
-    )
 
-    # Mock processor
-    def mock_process(source: Path, output: Path) -> ProcessingResult:
-        # Simulate processor logic: create output dir and file
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(f"Processed {source.name}")
-        return ProcessingResult(
-            source_path=source,
-            status="success",
-            output_path=output,
-        )
+def _set_description(project: Path, path: str, description: str) -> None:
+    index = project / ".nest" / "00_MASTER_INDEX.md"
+    lines = index.read_text().splitlines()
+    for number, line in enumerate(lines):
+        cells = line.split("|")
+        if line.startswith("|") and cells[1].strip() == path:
+            cells[-2] = f" {description} "
+            lines[number] = "|".join(cells)
+    index.write_text("\n".join(lines) + "\n")
 
-    mock_processor = Mock(spec=DocumentProcessorProtocol)
-    mock_processor.process.side_effect = mock_process
 
-    output_service = OutputMirrorService(filesystem=fs_adapter, processor=mock_processor)
+def test_sync_generates_index_for_converted_document(tmp_path: Path) -> None:
+    sources = tmp_path / "_nest_sources"
+    (sources / "contracts").mkdir(parents=True)
+    (sources / "contracts" / "doc.pdf").write_bytes(b"content")
 
-    index_service = IndexService(filesystem=fs_adapter, project_root=project_root)
+    build_sync_service(tmp_path, ScriptedProcessor()).sync()
 
-    metadata_service = MetadataExtractorService(filesystem=fs_adapter, project_root=project_root)
-
-    orphan_service = OrphanService(
-        filesystem=fs_adapter,
-        manifest=manifest_adapter,
-        project_root=project_root,
-    )
-
-    sync_service = SyncService(
-        discovery=discovery_service,
-        output=output_service,
-        manifest=manifest_service,
-        orphan=orphan_service,
-        index=index_service,
-        metadata=metadata_service,
-        project_root=project_root,
-    )
-
-    # Act
-    sync_service.sync()
-
-    # Assert
-    index_file = project_root / ".nest" / "00_MASTER_INDEX.md"
-    assert index_file.exists(), "Index file was not created"
-    content = index_file.read_text()
+    content = (tmp_path / ".nest" / "00_MASTER_INDEX.md").read_text()
     assert "# Nest Project Index" in content
-    # Note: OutputMirrorService typically changes extension to .md.
-    # contracts/doc.pdf -> contracts/doc.md
-    # Path in index is relative to processed_context
-    assert "contracts/doc.md" in content
-    # AC1: verify table format
     assert "| File | Lines | Description |" in content
+    assert "|------|------:|-------------|" in content
     assert "<!-- nest:index-table-start -->" in content
     assert "<!-- nest:index-table-end -->" in content
+    # contracts/doc.pdf -> contracts/doc.md, relative to the context directory
+    assert list(_index_rows(tmp_path)) == ["contracts/doc.md"]
+
+
+def test_passthrough_and_curated_files_through_a_project_lifecycle(tmp_path: Path) -> None:
+    sources = tmp_path / "_nest_sources"
+    context = tmp_path / "_nest_context"
+    (sources / "team").mkdir(parents=True)
+    (sources / "team" / "notes.txt").write_bytes(b"team notes\n")
+    (sources / "api.yaml").write_bytes(b"openapi: 3.0.0\ninfo:\n  title: Test API\n")
+    (sources / "archive.zip").write_bytes(b"PK\x03\x04" + b"\x00" * 100)
+    context.mkdir()
+    (context / "curated.txt").write_bytes(b"user curated\n")
+    (context / "curated.yaml").write_bytes(b"kind: curated\n")
+    (context / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    processor = ScriptedProcessor()
+
+    first = _sync(tmp_path, processor)
+
+    # Passthrough: exact bytes, mirrored layout, no conversion, unsupported ZIP ignored.
+    assert (context / "team" / "notes.txt").read_bytes() == b"team notes\n"
+    assert (context / "api.yaml").read_bytes() == b"openapi: 3.0.0\ninfo:\n  title: Test API\n"
+    assert processor.attempted == []
+    assert not (context / "archive.zip").exists()
+    assert (first.processed_count, first.failed_count) == (2, 0)
+    manifest = _manifest_files(tmp_path)
+    assert set(manifest) == {"team/notes.txt", "api.yaml"}
+    assert {entry["status"] for entry in manifest.values()} == {"success"}
+    # Text files placed directly in context are indexed and preserved; binaries are not indexed.
+    assert set(_index_rows(tmp_path)) == {
+        "team/notes.txt",
+        "api.yaml",
+        "curated.txt",
+        "curated.yaml",
+    }
+    assert first.user_curated_count == 2
+    assert (context / "diagram.png").exists()
+
+    # Unchanged sources are skipped.
+    again = _sync(tmp_path, processor)
+    assert (again.processed_count, again.skipped_count) == (0, 2)
+
+    # Removing a tracked source removes its output, row and manifest entry, not curated files.
+    (sources / "team" / "notes.txt").unlink()
+    removed = _sync(tmp_path, processor)
+    assert removed.orphans_removed == 1
+    assert not (context / "team" / "notes.txt").exists()
+    assert "team/notes.txt" not in _manifest_files(tmp_path)
+    assert set(_index_rows(tmp_path)) == {"api.yaml", "curated.txt", "curated.yaml"}
+    assert (context / "curated.txt").read_bytes() == b"user curated\n"
+    assert (context / "curated.yaml").read_bytes() == b"kind: curated\n"
+
+
+def test_explicit_markdown_wins_over_converted_pdf_with_the_same_output(tmp_path: Path) -> None:
+    sources = tmp_path / "_nest_sources"
+    sources.mkdir()
+    (sources / "report.md").write_text("# User's explicit report content")
+    (sources / "report.pdf").write_bytes(b"%PDF-1.4\n")
+    processor = ScriptedProcessor()
+
+    _sync(tmp_path, processor)
+
+    assert (tmp_path / "_nest_context" / "report.md").read_text() == (
+        "# User's explicit report content"
+    )
+    assert processor.attempted == []
+    manifest = _manifest_files(tmp_path)
+    assert manifest["report.md"]["status"] == "success"
+    assert manifest["report.pdf"]["status"] == "skipped"
+    assert "conflicts" in str(manifest["report.pdf"]["error"]).lower()
+
+
+def test_hints_describe_sources_and_legacy_glossary_hints_are_removed(tmp_path: Path) -> None:
+    sources = tmp_path / "_nest_sources"
+    sources.mkdir()
+    (sources / "doc.md").write_text("# My Document\n\nFirst paragraph.\n")
+    (sources / "data.csv").write_text("Name,Age,City\nJohn,30,NYC\n")
+    legacy = tmp_path / ".nest" / "00_GLOSSARY_HINTS.yaml"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("# Legacy hints\nterms: []\n")
+    processor = ScriptedProcessor()
+
+    _sync(tmp_path, processor)
+
+    hints_text = (tmp_path / ".nest" / "00_INDEX_HINTS.yaml").read_text()
+    assert "Auto-generated by nest sync" in hints_text
+    entries = {entry["path"]: entry for entry in yaml.safe_load(hints_text)["files"]}
+    assert set(entries) == {"doc.md", "data.csv"}
+    doc = entries["doc.md"]
+    assert len(doc["content_hash"]) == 16
+    assert doc["lines"] > 0
+    assert [heading["text"] for heading in doc["headings"]] == ["My Document"]
+    assert doc["first_paragraph"] == "First paragraph."
+    assert entries["data.csv"]["table_columns"] == ["Name", "Age", "City"]
+
+    # Legacy glossary hints are removed, not regenerated, and neither hint file is indexed.
+    assert not legacy.exists()
+    _sync(tmp_path, processor)
+    assert not legacy.exists()
+    index = (tmp_path / ".nest" / "00_MASTER_INDEX.md").read_text()
+    start = index.index("<!-- nest:index-table-start -->")
+    table = index[start : index.index("<!-- nest:index-table-end -->")]
+    assert set(_index_rows(tmp_path)) == {"doc.md", "data.csv"}
+    for internal in ("00_INDEX_HINTS", "00_GLOSSARY_HINTS", "00_MASTER_INDEX"):
+        assert internal not in table
+
+
+def test_description_survives_unchanged_source_and_clears_for_changed_source(
+    tmp_path: Path,
+) -> None:
+    sources = tmp_path / "_nest_sources"
+    sources.mkdir()
+    (sources / "stable.txt").write_text("Stable content\n")
+    (sources / "edited.txt").write_text("Original content\n")
+    processor = ScriptedProcessor()
+    _sync(tmp_path, processor)
+    assert _index_rows(tmp_path) == {"stable.txt": "", "edited.txt": ""}
+    _set_description(tmp_path, "stable.txt", "Custom stable description")
+    _set_description(tmp_path, "edited.txt", "Old description")
+
+    (sources / "edited.txt").write_text("Completely different content now\nWith more lines\n")
+    result = _sync(tmp_path, processor)
+
+    assert _index_rows(tmp_path) == {"stable.txt": "Custom stable description", "edited.txt": ""}
+    assert result.enrichment_needed == 1

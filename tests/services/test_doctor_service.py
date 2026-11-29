@@ -1,10 +1,24 @@
-"""Unit tests for DoctorService."""
+"""DoctorService tests: diagnosis and repair of real project directories.
 
+Environment probes (interpreter version, uv, git tags, model cache) are
+substituted at their process or network boundary. Project checks and repairs
+run against real files under ``tmp_path``.
+"""
+
+import json
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from nest.adapters.filesystem import FileSystemAdapter
+from nest.adapters.manifest import ManifestAdapter
+from nest.adapters.project_checker import ProjectChecker
+from nest.agents.vscode_writer import VSCodeAgentWriter
+from nest.core.checksum import compute_sha256
+from nest.core.exceptions import ConfigError
+from nest.core.paths import AGENT_DIR, AGENT_FILES
 from nest.services.doctor_service import (
     DoctorService,
     EnvironmentReport,
@@ -13,274 +27,51 @@ from nest.services.doctor_service import (
     ModelStatus,
     ProjectReport,
     ProjectStatus,
+    RemediationReport,
+    RemediationResult,
     list_issues,
 )
 
-
-class TestPythonVersionCheck:
-    """Tests for Python version validation."""
-
-    def test_supported_python_version_passes(self) -> None:
-        """Python 3.11.5+ should pass validation."""
-        service = DoctorService()
-
-        with patch("sys.version_info", (3, 12, 4)):
-            status = service._check_python_version()
-
-        assert status.name == "Python"
-        assert status.status == "pass"
-        assert status.current_value == "3.12.4"
-        assert status.message is None
-        assert status.suggestion is None
-
-    def test_minimum_python_version_passes(self) -> None:
-        """Python 3.11.5 exactly should pass."""
-        service = DoctorService()
-
-        with patch("sys.version_info", (3, 11, 5)):
-            status = service._check_python_version()
-
-        assert status.status == "pass"
-        assert status.current_value == "3.11.5"
-
-    def test_python_311_patch_below_minimum_fails(self) -> None:
-        """Python 3.11.4 predates the minimum and should fail."""
-        service = DoctorService()
-
-        with patch("sys.version_info", (3, 11, 4)):
-            status = service._check_python_version()
-
-        assert status.status == "fail"
-        assert "3.11.5" in status.message
-
-    def test_unsupported_python_version_fails(self) -> None:
-        """Python <3.11 should fail validation."""
-        service = DoctorService()
-
-        with patch("sys.version_info", (3, 10, 14)):
-            status = service._check_python_version()
-
-        assert status.name == "Python"
-        assert status.status == "fail"
-        assert status.current_value == "3.10.14"
-        assert "3.11.5" in status.message
-        assert status.suggestion is not None
+_LLM_ENV_VARS = (
+    "NEST_LLM_API_KEY",
+    "NEST_API_KEY",
+    "OPENAI_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "NEST_AI_API_KEY",
+    "NEST_AI_ENDPOINT",
+    "NEST_AI_MODEL",
+    "NEST_AI_VISION_MODEL",
+)
 
 
-class TestUvInstallationCheck:
-    """Tests for uv installation validation."""
-
-    def test_uv_installed_and_version_detected(self) -> None:
-        """uv installed with version should pass."""
-        service = DoctorService()
-
-        with patch("shutil.which", return_value="/usr/local/bin/uv"):
-            with patch("subprocess.run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout="uv 0.4.12 (abc123)\n")
-
-                status = service._check_uv_installation()
-
-        assert status.name == "uv"
-        assert status.status == "pass"
-        assert status.current_value == "0.4.12"
-        assert status.message is None
-
-    def test_uv_installed_with_unexpected_output_warns(self) -> None:
-        """uv version output without version should warn."""
-        service = DoctorService()
-
-        with patch("shutil.which", return_value="/usr/local/bin/uv"):
-            with patch("subprocess.run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout="uv\n")
-
-                status = service._check_uv_installation()
-
-        assert status.name == "uv"
-        assert status.status == "warning"
-        assert status.current_value == "found"
-        assert "determine" in status.message.lower()
-
-    def test_uv_not_in_path(self) -> None:
-        """uv not found should fail with helpful suggestion."""
-        service = DoctorService()
-
-        with patch("shutil.which", return_value=None):
-            status = service._check_uv_installation()
-
-        assert status.name == "uv"
-        assert status.status == "fail"
-        assert status.current_value == "not found"
-        assert "astral.sh" in status.suggestion
-
-    def test_uv_found_but_version_fails(self) -> None:
-        """uv found but version check fails should warn."""
-        service = DoctorService()
-
-        with patch("shutil.which", return_value="/usr/local/bin/uv"):
-            with patch("subprocess.run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=1, stdout="")
-
-                status = service._check_uv_installation()
-
-        assert status.name == "uv"
-        assert status.status == "warning"
-        assert status.current_value == "found"
-        assert "version" in status.message.lower()
-
-    def test_uv_version_command_timeout(self) -> None:
-        """Timeout during version check should warn but not fail."""
-        service = DoctorService()
-
-        with patch("shutil.which", return_value="/usr/local/bin/uv"):
-            with patch("subprocess.run", side_effect=TimeoutError):
-                status = service._check_uv_installation()
-
-        assert status.status == "warning"
-        assert "version check failed" in status.message
+@pytest.fixture(autouse=True)
+def _no_llm_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _LLM_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
-class TestNestVersionCheck:
-    """Tests for Nest version validation."""
-
-    def test_nest_version_reported_no_git_client(self) -> None:
-        """Nest version should be reported from __version__ when no git client."""
-        service = DoctorService()
-
-        with patch("nest.__version__", "1.0.0"):
-            status = service._check_nest_version()
-
-        assert status.name == "Nest"
-        assert status.status == "pass"
-        assert status.current_value == "1.0.0"
-
-    def test_nest_version_reported_with_git_client(self) -> None:
-        """Nest version should be reported when git returns same version."""
-        mock_git = MagicMock()
-        mock_git.list_tags.return_value = ["v1.0.0"]
-        mock_config = MagicMock()
-        mock_config.load.return_value = MagicMock(
-            install=MagicMock(source="git+https://github.com/jbb10/nest")
-        )
-        service = DoctorService(git_client=mock_git, user_config=mock_config)
-
-        with patch("nest.__version__", "1.0.0"):
-            status = service._check_nest_version()
-
-        assert status.name == "Nest"
-        assert status.status == "pass"
-        assert status.current_value == "1.0.0"
-
-    def test_nest_version_update_available_warns(self) -> None:
-        """Newer Nest version should be reported as available."""
-        mock_git = MagicMock()
-        mock_git.list_tags.return_value = ["v1.2.0", "v1.0.0"]
-        mock_config = MagicMock()
-        mock_config.load.return_value = MagicMock(
-            install=MagicMock(source="git+https://github.com/jbb10/nest")
-        )
-        service = DoctorService(git_client=mock_git, user_config=mock_config)
-
-        with patch("nest.__version__", "1.0.0"):
-            status = service._check_nest_version()
-
-        assert status.name == "Nest"
-        assert status.status == "warning"
-        assert status.current_value == "1.0.0"
-        assert "available" in (status.message or "")
-        assert status.suggestion is not None
-
-    def test_nest_version_check_graceful_on_network_error(self) -> None:
-        """Git client error should not break doctor — just skip version comparison."""
-        from nest.core.exceptions import ConfigError
-
-        mock_git = MagicMock()
-        mock_git.list_tags.side_effect = ConfigError("network error")
-        mock_config = MagicMock()
-        mock_config.load.return_value = MagicMock(
-            install=MagicMock(source="git+https://github.com/jbb10/nest")
-        )
-        service = DoctorService(git_client=mock_git, user_config=mock_config)
-
-        with patch("nest.__version__", "1.0.0"):
-            status = service._check_nest_version()
-
-        assert status.name == "Nest"
-        assert status.status == "pass"
-        assert status.current_value == "1.0.0"
-
-    def test_nest_version_check_graceful_on_missing_config(self) -> None:
-        """Missing user config should not break doctor."""
-        mock_git = MagicMock()
-        mock_config = MagicMock()
-        mock_config.load.return_value = None
-        service = DoctorService(git_client=mock_git, user_config=mock_config)
-
-        with patch("nest.__version__", "1.0.0"):
-            status = service._check_nest_version()
-
-        assert status.status == "pass"
-        assert status.current_value == "1.0.0"
-
-
-class TestCheckEnvironment:
-    """Tests for complete environment validation."""
-
-    def test_check_environment_returns_complete_report(self) -> None:
-        """check_environment() should return report with all checks."""
-        service = DoctorService()
-
-        with patch("sys.version_info", (3, 11, 5)):
-            with patch("shutil.which", return_value="/usr/local/bin/uv"):
-                with patch("subprocess.run") as mock_run:
-                    mock_run.return_value = MagicMock(returncode=0, stdout="uv 0.4.12\n")
-                    with patch("nest.__version__", "1.0.0"):
-                        report = service.check_environment()
-
-        assert isinstance(report, EnvironmentReport)
-        assert report.python.status == "pass"
-        assert report.uv.status == "pass"
-        assert report.nest.status == "pass"
-        assert report.llm is not None
-
-    def test_all_pass_property_true_when_no_failures(self) -> None:
-        """all_pass should be True when no failures."""
-        report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "warning", "1.0.0", message="update available"),
-        )
-
-        assert report.all_pass is True
-
-    def test_all_pass_property_false_when_failure(self) -> None:
-        """all_pass should be False when any check fails."""
-        report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "fail", "3.9.1"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-
-        assert report.all_pass is False
-
-
-class MockModelChecker:
-    """Mock implementation of ModelCacheProtocol for testing."""
+class FakeModelChecker:
+    """Model cache with a fixed state and an optional download failure."""
 
     def __init__(
         self,
+        *,
         cached: bool = True,
         size: int = 1_800_000_000,
         cache_status: str = "exists",
-    ):
+        download_failure: Exception | None = None,
+    ) -> None:
         self._cached = cached
         self._size = size
         self._cache_status = cache_status
+        self._download_failure = download_failure
+        self.downloads = 0
 
     def are_models_cached(self) -> bool:
         return self._cached
 
     def get_cache_path(self) -> Path:
-        return Path.home() / ".cache" / "docling" / "models"
+        return Path("models-cache")
 
     def get_cache_size(self) -> int:
         return self._size
@@ -289,34 +80,185 @@ class MockModelChecker:
         return self._cache_status
 
     def download_if_needed(self, progress: bool = True) -> bool:
-        return not self._cached
+        self.downloads += 1
+        if self._download_failure is not None:
+            raise self._download_failure
+        self._cached = True
+        return True
+
+
+class FailingSaveManifest(ManifestAdapter):
+    """Real manifest adapter whose save always fails, as on a read-only volume."""
+
+    def save(self, project_dir: Path, manifest: object) -> None:  # type: ignore[override]
+        raise OSError("manifest volume is read-only")
+
+
+def _service(
+    *,
+    model_checker: FakeModelChecker | None = None,
+    manifest_adapter: ManifestAdapter | None = None,
+    with_project_checker: bool = True,
+) -> DoctorService:
+    filesystem = FileSystemAdapter()
+    return DoctorService(
+        model_checker=model_checker,
+        project_checker=ProjectChecker() if with_project_checker else None,
+        manifest_adapter=manifest_adapter or ManifestAdapter(),
+        filesystem=filesystem,
+        agent_writer=VSCodeAgentWriter(filesystem),
+    )
+
+
+def _make_project(root: Path) -> Path:
+    """Create a healthy project on disk."""
+    (root / "_nest_sources").mkdir(parents=True)
+    (root / "_nest_context").mkdir()
+    ManifestAdapter().create(root)
+    VSCodeAgentWriter(FileSystemAdapter()).generate_all(root / AGENT_DIR)
+    return root
+
+
+def _check(root: Path) -> ProjectStatus:
+    report = _service().check_project(root)
+    assert report is not None
+    return report.status
+
+
+def _env(**overrides: str) -> EnvironmentReport:
+    statuses = {"python": "pass", "uv": "pass", "nest": "pass", **overrides}
+    return EnvironmentReport(
+        python=EnvironmentStatus("Python", statuses["python"], "3.11.5"),
+        uv=EnvironmentStatus("uv", statuses["uv"], "0.4.12"),
+        nest=EnvironmentStatus("Nest", statuses["nest"], "1.0.0"),
+    )
+
+
+def _project_status(
+    manifest: str = "valid", agent: bool = True, folders: str = "intact"
+) -> ProjectStatus:
+    return ProjectStatus(
+        manifest_status=manifest,
+        manifest_version="1.0.0" if manifest == "valid" else None,
+        current_version="1.0.0",
+        agent_file_present=agent,
+        folders_status=folders,
+        meta_folder_present=True,
+        legacy_layout_detected=False,
+        suggestions=[],
+    )
+
+
+def _uv_run(stdout: str, returncode: int = 0) -> MagicMock:
+    return MagicMock(return_value=MagicMock(returncode=returncode, stdout=stdout))
+
+
+def _check_environment(
+    *,
+    python: tuple[int, int, int] = (3, 12, 4),
+    uv_path: str | None = "/usr/local/bin/uv",
+    uv_run: MagicMock | None = None,
+    service: DoctorService | None = None,
+) -> EnvironmentReport:
+    with (
+        patch("sys.version_info", python),
+        patch("shutil.which", return_value=uv_path),
+        patch("subprocess.run", uv_run or _uv_run("uv 0.4.12 (abc123)\n")),
+    ):
+        return (service or DoctorService()).check_environment()
+
+
+class TestEnvironmentChecks:
+    @pytest.mark.parametrize(
+        ("version", "status"),
+        [((3, 12, 4), "pass"), ((3, 11, 5), "pass"), ((3, 11, 4), "fail"), ((3, 10, 14), "fail")],
+    )
+    def test_python_minimum_is_3_11_5(self, version: tuple[int, int, int], status: str) -> None:
+        report = _check_environment(python=version)
+
+        assert report.python.status == status
+        assert report.python.current_value == ".".join(map(str, version))
+        if status == "fail":
+            assert "3.11.5" in (report.python.message or "")
+            assert report.python.suggestion is not None
+
+    def test_uv_version_is_read_from_its_output(self) -> None:
+        report = _check_environment()
+
+        assert report.uv.status == "pass"
+        assert report.uv.current_value == "0.4.12"
+
+    def test_missing_uv_fails_with_install_pointer(self) -> None:
+        report = _check_environment(uv_path=None)
+
+        assert report.uv.status == "fail"
+        assert report.uv.current_value == "not found"
+        assert "astral.sh" in (report.uv.suggestion or "")
+
+    @pytest.mark.parametrize(
+        "uv_run",
+        [
+            _uv_run("uv\n"),
+            _uv_run("", returncode=1),
+            MagicMock(side_effect=subprocess.TimeoutExpired("uv", 5)),
+        ],
+        ids=["no-version-in-output", "nonzero-exit", "timeout"],
+    )
+    def test_unreadable_uv_version_warns_without_failing(self, uv_run: MagicMock) -> None:
+        report = _check_environment(uv_run=uv_run)
+
+        assert report.uv.status == "warning"
+        assert report.uv.current_value == "found"
+        assert report.all_pass is True
+
+    @pytest.mark.parametrize(
+        ("tags", "status"),
+        [(["v1.0.0"], "pass"), (["v1.2.0", "v1.0.0"], "warning"), (ConfigError("offline"), "pass")],
+        ids=["current", "update-available", "offline"],
+    )
+    def test_nest_version_compares_with_remote_tags(
+        self, tags: list[str] | ConfigError, status: str
+    ) -> None:
+        git = MagicMock()
+        if isinstance(tags, ConfigError):
+            git.list_tags.side_effect = tags
+        else:
+            git.list_tags.return_value = tags
+        config = MagicMock()
+        config.load.return_value = MagicMock(install=MagicMock(source="git+https://example/nest"))
+        service = DoctorService(git_client=git, user_config=config)
+
+        with patch("nest.__version__", "1.0.0"):
+            report = _check_environment(service=service)
+
+        assert report.nest.status == status
+        assert report.nest.current_value == "1.0.0"
+        if status == "warning":
+            assert "1.2.0 available" in (report.nest.message or "")
+            assert "nest update" in (report.nest.suggestion or "")
+
+    def test_nest_version_without_user_config_reports_current_version(self) -> None:
+        config = MagicMock()
+        config.load.return_value = None
+
+        with patch("nest.__version__", "1.0.0"):
+            report = _check_environment(service=DoctorService(MagicMock(), user_config=config))
+
+        assert report.nest.status == "pass"
+        assert report.nest.current_value == "1.0.0"
+
+    def test_a_failing_check_makes_the_report_fail(self) -> None:
+        assert _env(nest="warning").all_pass is True
+        assert _env(python="fail").all_pass is False
 
 
 class TestLLMConfigCheck:
-    """Tests for the LLM configuration environment check."""
-
-    _ALL_VARS = (
-        "NEST_LLM_API_KEY",
-        "NEST_API_KEY",
-        "OPENAI_API_KEY",
-        "NEST_AI_API_KEY",
-        "NEST_AI_ENDPOINT",
-        "NEST_AI_MODEL",
-        "NEST_AI_VISION_MODEL",
-    )
-
-    @pytest.fixture(autouse=True)
-    def _clean_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        for name in self._ALL_VARS:
-            monkeypatch.delenv(name, raising=False)
-
-    def test_configured_llm_passes_and_names_the_variable(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_configured_llm_names_the_variable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("NEST_LLM_API_KEY", "k")
 
-        status = DoctorService()._check_llm_config()
+        status = _check_environment().llm
 
+        assert status is not None
         assert status.status == "pass"
         assert status.current_value == "configured"
         assert status.message == "via NEST_LLM_API_KEY"
@@ -324,901 +266,388 @@ class TestLLMConfigCheck:
     def test_legacy_nest_ai_vars_warn_and_point_at_config_llm(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An upgraded user whose RC still exports NEST_AI_* is told what to do."""
         monkeypatch.setenv("NEST_AI_API_KEY", "old")
         monkeypatch.setenv("NEST_AI_ENDPOINT", "https://old")
 
-        status = DoctorService()._check_llm_config()
+        status = _check_environment().llm
 
+        assert status is not None
         assert status.status == "warning"
         assert status.current_value == "not configured"
         assert status.message == "NEST_AI_API_KEY, NEST_AI_ENDPOINT no longer read"
-        assert status.suggestion is not None
-        assert "nest config llm" in status.suggestion
+        assert "nest config llm" in (status.suggestion or "")
 
     def test_unconfigured_llm_is_optional(self) -> None:
-        status = DoctorService()._check_llm_config()
+        status = _check_environment().llm
 
+        assert status is not None
         assert status.status == "pass"
         assert status.current_value == "not configured"
         assert status.message == "optional"
 
-    def test_list_issues_includes_llm_check_failures(self) -> None:
-        report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
+
+class TestModelReport:
+    def test_cached_models_report_their_size(self) -> None:
+        report = _service(model_checker=FakeModelChecker()).check_ml_models()
+
+        assert report is not None
+        assert report.all_pass is True
+        assert report.models.size_bytes == 1_800_000_000
+        assert report.models.suggestion is None
+
+    @pytest.mark.parametrize("cache_status", ["not_created", "empty"])
+    def test_uncached_models_suggest_init(self, cache_status: str) -> None:
+        checker = FakeModelChecker(cached=False, size=0, cache_status=cache_status)
+
+        report = _service(model_checker=checker).check_ml_models()
+
+        assert report is not None
+        assert report.all_pass is False
+        assert report.models.size_bytes is None
+        assert report.models.cache_status == cache_status
+        assert report.models.suggestion == "Run `nest init` to download models"
+
+    def test_no_report_without_a_model_checker(self) -> None:
+        assert _service().check_ml_models() is None
+
+
+class TestCheckProject:
+    def test_no_report_without_a_project_checker(self, tmp_path: Path) -> None:
+        assert _service(with_project_checker=False).check_project(tmp_path) is None
+
+    def test_healthy_project_passes(self, tmp_path: Path) -> None:
+        report = _service().check_project(_make_project(tmp_path))
+
+        assert report is not None
+        assert report.all_pass is True
+        assert report.status.manifest_status == "valid"
+        assert report.status.folders_status == "intact"
+        assert report.status.suggestions == []
+
+    def test_missing_manifest_suggests_init(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / ".nest" / "manifest.json").unlink()
+
+        status = _check(tmp_path)
+
+        assert status.manifest_status == "missing"
+        assert status.manifest_version is None
+        assert "nest init" in " ".join(status.suggestions)
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("{not json", "invalid_json"),
+            (json.dumps({"files": "wrong"}), "invalid_structure"),
+        ],
+    )
+    def test_unreadable_manifest_is_classified_and_points_at_fix(
+        self, tmp_path: Path, content: str, expected: str
+    ) -> None:
+        _make_project(tmp_path)
+        (tmp_path / ".nest" / "manifest.json").write_text(content, encoding="utf-8")
+
+        status = _check(tmp_path)
+
+        assert status.manifest_status == expected
+        assert status.manifest_version is None
+        assert "nest doctor --fix" in " ".join(status.suggestions)
+
+    def test_manifest_from_another_version_suggests_update(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        manifest_path = tmp_path / ".nest" / "manifest.json"
+        data = json.loads(manifest_path.read_text("utf-8"))
+        data["nest_version"] = "0.0.1"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+        status = _check(tmp_path)
+
+        assert status.manifest_status == "version_mismatch"
+        assert status.manifest_version == "0.0.1"
+        assert "nest update" in " ".join(status.suggestions)
+
+    def test_missing_agent_files_are_named(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / AGENT_DIR / AGENT_FILES[0]).unlink()
+
+        report = _service().check_project(tmp_path)
+
+        assert report is not None
+        assert report.status.agent_file_present is False
+        assert report.all_pass is False
+        assert f"Missing agent files: {AGENT_FILES[0]}" in report.status.suggestions
+
+    @pytest.mark.parametrize(
+        ("missing", "expected"),
+        [
+            (["_nest_sources"], "sources_missing"),
+            (["_nest_context"], "context_missing"),
+            (["_nest_sources", "_nest_context"], "both_missing"),
+        ],
+    )
+    def test_missing_folders_are_classified(
+        self, tmp_path: Path, missing: list[str], expected: str
+    ) -> None:
+        _make_project(tmp_path)
+        for name in missing:
+            (tmp_path / name).rmdir()
+
+        status = _check(tmp_path)
+
+        assert status.folders_status == expected
+        assert "nest init" in " ".join(status.suggestions)
+
+
+class TestListIssues:
+    def test_all_passing_reports_no_issues(self) -> None:
+        model = ModelReport(ModelStatus(True, 1, Path("m"), "exists"))
+
+        assert list_issues(_env(), model, ProjectReport(_project_status())) == []
+        assert list_issues(_env(), None, None) == []
+
+    def test_environment_failure_carries_its_message(self) -> None:
+        env = EnvironmentReport(
+            python=EnvironmentStatus("Python", "fail", "3.9", message="requires 3.11.5+"),
             uv=EnvironmentStatus("uv", "pass", "0.4.12"),
             nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
             llm=EnvironmentStatus("LLM", "fail", "broken", message="bad"),
         )
 
-        assert list_issues(report, None, None) == ["LLM check failed (bad)"]
+        assert list_issues(env, None, None) == [
+            "Python check failed (requires 3.11.5+)",
+            "LLM check failed (bad)",
+        ]
 
-
-class TestModelValidation:
-    """Tests for ML model validation functionality."""
-
-    def test_check_ml_models_when_models_cached(self) -> None:
-        """check_ml_models() should report success when models are cached."""
-        mock_checker = MockModelChecker(cached=True, size=1_800_000_000, cache_status="exists")
-        service = DoctorService(model_checker=mock_checker)
-
-        report = service.check_ml_models()
-
-        assert report is not None
-        assert isinstance(report, ModelReport)
-        assert report.models.cached is True
-        assert report.models.size_bytes == 1_800_000_000
-        assert report.models.cache_status == "exists"
-        assert report.models.suggestion is None
-
-    def test_check_ml_models_when_models_not_cached(self) -> None:
-        """check_ml_models() should report failure with suggestion when models not cached."""
-        mock_checker = MockModelChecker(cached=False, size=0, cache_status="not_created")
-        service = DoctorService(model_checker=mock_checker)
-
-        report = service.check_ml_models()
-
-        assert report is not None
-        assert report.models.cached is False
-        assert report.models.size_bytes is None
-        assert report.models.cache_status == "not_created"
-        assert report.models.suggestion == "Run `nest init` to download models"
-
-    def test_check_ml_models_when_cache_empty(self) -> None:
-        """check_ml_models() should handle empty cache directory."""
-        mock_checker = MockModelChecker(cached=False, size=0, cache_status="empty")
-        service = DoctorService(model_checker=mock_checker)
-
-        report = service.check_ml_models()
-
-        assert report is not None
-        assert report.models.cached is False
-        assert report.models.cache_status == "empty"
-
-    def test_check_ml_models_returns_none_when_no_checker(self) -> None:
-        """check_ml_models() should return None when no model checker configured."""
-        service = DoctorService(model_checker=None)
-
-        report = service.check_ml_models()
-
-        assert report is None
-
-    def test_model_report_all_pass_true_when_cached(self) -> None:
-        """ModelReport.all_pass should be True when models are cached."""
-        report = ModelReport(
-            models=ModelStatus(
-                cached=True,
-                size_bytes=1_800_000_000,
-                cache_path=Path.home() / ".cache" / "docling" / "models",
-                cache_status="exists",
-            )
+    def test_combined_environment_model_and_project_issues(self) -> None:
+        model = ModelReport(ModelStatus(False, None, Path("m"), "not_created"))
+        project = ProjectReport(
+            _project_status(manifest="missing", agent=False, folders="both_missing")
         )
 
-        assert report.all_pass is True
-
-    def test_model_report_all_pass_false_when_not_cached(self) -> None:
-        """ModelReport.all_pass should be False when models not cached."""
-        report = ModelReport(
-            models=ModelStatus(
-                cached=False,
-                size_bytes=None,
-                cache_path=Path.home() / ".cache" / "docling" / "models",
-                cache_status="not_created",
-            )
-        )
-
-        assert report.all_pass is False
-
-
-class TestProjectStatusDataclass:
-    """Tests for ProjectStatus dataclass."""
-
-    def test_project_status_valid_project(self) -> None:
-        """ProjectStatus should hold all validation states."""
-        status = ProjectStatus(
-            manifest_status="valid",
-            manifest_version="1.0.0",
-            current_version="1.0.0",
-            agent_file_present=True,
-            folders_status="intact",
-            meta_folder_present=True,
-            legacy_layout_detected=False,
-            suggestions=[],
-        )
-
-        assert status.manifest_status == "valid"
-        assert status.manifest_version == "1.0.0"
-        assert status.current_version == "1.0.0"
-        assert status.agent_file_present is True
-        assert status.folders_status == "intact"
-        assert status.suggestions == []
-
-    def test_project_status_with_issues(self) -> None:
-        """ProjectStatus should track multiple issues."""
-        status = ProjectStatus(
-            manifest_status="missing",
-            manifest_version=None,
-            current_version="1.0.0",
-            agent_file_present=False,
-            folders_status="sources_missing",
-            meta_folder_present=True,
-            legacy_layout_detected=False,
-            suggestions=["Run `nest init` to create project"],
-        )
-
-        assert status.manifest_status == "missing"
-        assert status.manifest_version is None
-        assert not status.agent_file_present
-        assert status.folders_status == "sources_missing"
-        assert len(status.suggestions) == 1
-
-
-class TestProjectReportDataclass:
-    """Tests for ProjectReport dataclass."""
-
-    def test_project_report_all_pass_true_when_valid(self) -> None:
-        """ProjectReport.all_pass should be True for valid project."""
-        status = ProjectStatus(
-            manifest_status="valid",
-            manifest_version="1.0.0",
-            current_version="1.0.0",
-            agent_file_present=True,
-            folders_status="intact",
-            meta_folder_present=True,
-            legacy_layout_detected=False,
-            suggestions=[],
-        )
-        report = ProjectReport(status=status)
-
-        assert report.all_pass is True
-
-    def test_project_report_all_pass_false_when_manifest_missing(self) -> None:
-        """ProjectReport.all_pass should be False when manifest missing."""
-        status = ProjectStatus(
-            manifest_status="missing",
-            manifest_version=None,
-            current_version="1.0.0",
-            agent_file_present=True,
-            folders_status="intact",
-            meta_folder_present=True,
-            legacy_layout_detected=False,
-            suggestions=[],
-        )
-        report = ProjectReport(status=status)
-
-        assert report.all_pass is False
-
-    def test_project_report_all_pass_false_when_agent_missing(self) -> None:
-        """ProjectReport.all_pass should be False when agent file missing."""
-        status = ProjectStatus(
-            manifest_status="valid",
-            manifest_version="1.0.0",
-            current_version="1.0.0",
-            agent_file_present=False,
-            folders_status="intact",
-            meta_folder_present=True,
-            legacy_layout_detected=False,
-            suggestions=[],
-        )
-        report = ProjectReport(status=status)
-
-        assert report.all_pass is False
-
-    def test_project_report_all_pass_false_when_folders_missing(self) -> None:
-        """ProjectReport.all_pass should be False when folders missing."""
-        status = ProjectStatus(
-            manifest_status="valid",
-            manifest_version="1.0.0",
-            current_version="1.0.0",
-            agent_file_present=True,
-            folders_status="sources_missing",
-            meta_folder_present=True,
-            legacy_layout_detected=False,
-            suggestions=[],
-        )
-        report = ProjectReport(status=status)
-
-        assert report.all_pass is False
-
-
-class MockProjectChecker:
-    """Mock implementation of ProjectCheckerProtocol for testing."""
-
-    def __init__(
-        self,
-        manifest_exists: bool = True,
-        manifest_error_message: str | None = None,
-        manifest_version: str = "1.0.0",
-        agent_exists: bool = True,
-        sources_exist: bool = True,
-        context_exist: bool = True,
-        meta_folder_exists: bool = True,
-        has_legacy_layout: bool = False,
-        missing_agents: list[str] | None = None,
-    ) -> None:
-        """Initialize mock with desired states."""
-        self._manifest_exists = manifest_exists
-        self._manifest_error_message = manifest_error_message
-        self._manifest_version = manifest_version
-        self._agent_exists = agent_exists
-        self._sources_exist = sources_exist
-        self._context_exist = context_exist
-        self._meta_folder_exists = meta_folder_exists
-        self._has_legacy_layout = has_legacy_layout
-        self._missing_agents = (
-            missing_agents
-            if missing_agents is not None
-            else (
-                []
-                if agent_exists
-                else [
-                    "nest.agent.md",
-                    "nest-master-researcher.agent.md",
-                    "nest-master-synthesizer.agent.md",
-                    "nest-master-planner.agent.md",
-                ]
-            )
-        )
-
-    def manifest_exists(self, project_dir: Path) -> bool:
-        """Check if manifest exists."""
-        return self._manifest_exists
-
-    def load_manifest(self, project_dir: Path) -> MagicMock:
-        """Load manifest (may raise ManifestError)."""
-        if self._manifest_error_message is not None:
-            from nest.core.exceptions import ManifestError
-
-            raise ManifestError(self._manifest_error_message)
-
-        manifest = MagicMock()
-        manifest.nest_version = self._manifest_version
-        return manifest
-
-    def agent_file_exists(self, project_dir: Path) -> bool:
-        """Check if agent file exists."""
-        return self._agent_exists
-
-    def missing_agent_files(self, project_dir: Path) -> list[str]:
-        """Return list of missing agent filenames."""
-        return self._missing_agents
-
-    def source_folder_exists(self, project_dir: Path) -> bool:
-        """Check if source folder exists."""
-        return self._sources_exist
-
-    def context_folder_exists(self, project_dir: Path) -> bool:
-        """Check if context folder exists."""
-        return self._context_exist
-
-    def meta_folder_exists(self, project_dir: Path) -> bool:
-        """Check if .nest/ metadata folder exists."""
-        return self._meta_folder_exists
-
-    def has_legacy_layout(self, project_dir: Path) -> bool:
-        """Check if legacy layout detected."""
-        return self._has_legacy_layout
-
-
-class TestCheckProject:
-    """Tests for DoctorService.check_project()."""
-
-    def test_check_project_returns_none_when_no_checker(self, tmp_path: Path) -> None:
-        """check_project() should return None when no project checker configured."""
-        service = DoctorService(project_checker=None)
-
-        report = service.check_project(tmp_path)
-
-        assert report is None
-
-    def test_check_project_valid_project(self, tmp_path: Path) -> None:
-        """check_project() should return report for valid project."""
-        mock_checker = MockProjectChecker()
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.manifest_status == "valid"
-        assert report.status.agent_file_present is True
-        assert report.status.folders_status == "intact"
-        assert report.all_pass is True
-        assert report.status.suggestions == []
-
-    def test_check_project_missing_manifest(self, tmp_path: Path) -> None:
-        """check_project() should detect missing manifest."""
-        mock_checker = MockProjectChecker(manifest_exists=False)
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.manifest_status == "missing"
-        assert report.status.manifest_version is None
-        assert report.all_pass is False
-        assert "nest init" in " ".join(report.status.suggestions)
-
-    def test_check_project_invalid_json_manifest(self, tmp_path: Path) -> None:
-        """check_project() should detect invalid JSON in manifest."""
-        mock_checker = MockProjectChecker(manifest_error_message="Invalid JSON")
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.manifest_status == "invalid_json"
-        assert report.status.manifest_version is None
-        assert report.all_pass is False
-        assert "nest doctor --fix" in " ".join(report.status.suggestions)
-
-    def test_check_project_invalid_structure_manifest(self, tmp_path: Path) -> None:
-        """check_project() should detect invalid structure in manifest."""
-        mock_checker = MockProjectChecker(manifest_error_message="Invalid structure for manifest")
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.manifest_status == "invalid_structure"
-        assert report.status.manifest_version is None
-        assert report.all_pass is False
-        assert "nest doctor --fix" in " ".join(report.status.suggestions)
-
-    def test_check_project_version_mismatch(self, tmp_path: Path) -> None:
-        """check_project() should detect manifest version mismatch."""
-        mock_checker = MockProjectChecker(manifest_version="0.9.0")
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.manifest_status == "version_mismatch"
-        assert report.status.manifest_version == "0.9.0"
-        assert report.status.current_version == "1.0.0"
-        assert "nest update" in " ".join(report.status.suggestions)
-
-    def test_check_project_missing_agent_file(self, tmp_path: Path) -> None:
-        """check_project() should detect missing agent file."""
-        mock_checker = MockProjectChecker(agent_exists=False)
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.agent_file_present is False
-        assert report.all_pass is False
-        assert "missing agent files" in " ".join(report.status.suggestions).lower()
-
-    def test_check_project_missing_sources_folder(self, tmp_path: Path) -> None:
-        """check_project() should detect missing sources folder."""
-        mock_checker = MockProjectChecker(sources_exist=False)
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.folders_status == "sources_missing"
-        assert report.all_pass is False
-        assert "_nest_sources" in " ".join(report.status.suggestions)
-
-    def test_check_project_missing_context_folder(self, tmp_path: Path) -> None:
-        """check_project() should detect missing context folder."""
-        mock_checker = MockProjectChecker(context_exist=False)
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.folders_status == "context_missing"
-        assert report.all_pass is False
-        assert "_nest_context" in " ".join(report.status.suggestions)
-
-    def test_check_project_both_folders_missing(self, tmp_path: Path) -> None:
-        """check_project() should detect both folders missing."""
-        mock_checker = MockProjectChecker(sources_exist=False, context_exist=False)
-        service = DoctorService(project_checker=mock_checker)
-
-        with patch("nest.__version__", "1.0.0"):
-            report = service.check_project(tmp_path)
-
-        assert report is not None
-        assert report.status.folders_status == "both_missing"
-        assert report.all_pass is False
-
-
-class TestRemediationResult:
-    """Tests for RemediationResult dataclass."""
-
-    def test_remediation_result_success(self) -> None:
-        """RemediationResult should store successful remediation."""
-        from nest.services.doctor_service import RemediationResult
-
-        result = RemediationResult(
-            issue="missing_manifest",
-            attempted=True,
-            success=True,
-            message="Manifest rebuilt successfully",
-        )
-
-        assert result.issue == "missing_manifest"
-        assert result.attempted is True
-        assert result.success is True
-        assert result.message == "Manifest rebuilt successfully"
-
-    def test_remediation_result_failure(self) -> None:
-        """RemediationResult should store failed remediation."""
-        from nest.services.doctor_service import RemediationResult
-
-        result = RemediationResult(
-            issue="model_download",
-            attempted=True,
-            success=False,
-            message="Network error: connection timeout",
-        )
-
-        assert result.issue == "model_download"
-        assert result.attempted is True
-        assert result.success is False
-        assert "timeout" in result.message
-
-    def test_remediation_result_not_attempted(self) -> None:
-        """RemediationResult should handle not attempted."""
-        from nest.services.doctor_service import RemediationResult
-
-        result = RemediationResult(
-            issue="agent_file",
-            attempted=False,
-            success=False,
-            message="User declined",
-        )
-
-        assert result.attempted is False
-        assert result.success is False
+        assert list_issues(_env(), model, project) == [
+            "ML models not cached",
+            "Manifest missing",
+            "Agent files missing",
+            "Project folders missing",
+        ]
+
+    def test_each_distinct_manifest_and_folder_state_has_its_own_issue(self) -> None:
+        def issues(**kwargs: str) -> list[str]:
+            return list_issues(_env(), None, ProjectReport(_project_status(**kwargs)))
+
+        assert issues(manifest="invalid_json") == ["Manifest has invalid JSON"]
+        assert issues(manifest="version_mismatch") == ["Manifest version mismatch"]
+        assert issues(folders="sources_missing") == ["_nest_sources/ folder missing"]
+        assert issues(folders="context_missing") == ["_nest_context/ folder missing"]
 
 
 class TestRemediationReport:
-    """Tests for RemediationReport dataclass."""
+    def test_success_and_attempt_flags_follow_the_results(self) -> None:
+        ok = RemediationResult("a", True, True, "done")
+        failed = RemediationResult("b", True, False, "boom")
+        declined = RemediationResult("c", False, False, "User declined")
 
-    def test_remediation_report_all_succeeded(self) -> None:
-        """RemediationReport should detect all successes."""
-        from nest.services.doctor_service import RemediationReport, RemediationResult
+        assert RemediationReport([ok, ok]).all_succeeded is True
+        assert RemediationReport([ok, failed]).all_succeeded is False
+        declined_only = RemediationReport([declined])
+        assert declined_only.all_succeeded is True
+        assert declined_only.any_attempted is False
+        assert RemediationReport([]).any_attempted is False
+        assert RemediationReport([ok, declined]).any_attempted is True
 
-        results = [
-            RemediationResult("manifest", True, True, "Manifest rebuilt"),
-            RemediationResult("folders", True, True, "Folders created"),
+
+def _processed_source(root: Path, name: str, content: bytes) -> str:
+    """Create a source with its prepared output; return the source checksum."""
+    source = root / "_nest_sources" / name
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(content)
+    output = (root / "_nest_context" / name).with_suffix(".md")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("# prepared", encoding="utf-8")
+    return compute_sha256(source)
+
+
+class TestRepairs:
+    def test_recreate_folders_creates_only_what_is_missing(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / "_nest_context").rmdir()
+        (tmp_path / "_nest_sources" / "keep.pdf").write_bytes(b"x")
+
+        result = _service().recreate_folders(tmp_path)
+
+        assert (result.attempted, result.success) == (True, True)
+        assert (tmp_path / "_nest_context").is_dir()
+        assert (tmp_path / "_nest_sources" / "keep.pdf").read_bytes() == b"x"
+        assert _service().recreate_folders(tmp_path).attempted is False
+
+    def test_rebuild_manifest_restores_only_sources_with_prepared_output(
+        self, tmp_path: Path
+    ) -> None:
+        _make_project(tmp_path)
+        nested_hash = _processed_source(tmp_path, "reports/q1.pdf", b"q1")
+        (tmp_path / "_nest_sources" / "unprepared.pdf").write_bytes(b"u")
+        (tmp_path / ".nest" / "manifest.json").write_text("{broken", encoding="utf-8")
+
+        result = _service().rebuild_manifest(tmp_path)
+
+        assert (result.attempted, result.success) == (True, True)
+        manifest = ManifestAdapter().load(tmp_path)
+        assert list(manifest.files) == [str(Path("reports/q1.pdf"))]
+        entry = manifest.files[str(Path("reports/q1.pdf"))]
+        assert entry.sha256 == nested_hash
+        assert entry.output == str(Path("reports/q1.md"))
+        assert entry.status == "success"
+
+    def test_rebuild_manifest_without_sources_writes_an_empty_manifest(
+        self, tmp_path: Path
+    ) -> None:
+        result = _service().rebuild_manifest(tmp_path)
+
+        assert result.success is True
+        assert ManifestAdapter().load(tmp_path).files == {}
+
+    def test_regenerate_agent_files_restores_every_agent_file(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        for name in AGENT_FILES:
+            (tmp_path / AGENT_DIR / name).unlink()
+
+        result = _service().regenerate_agent_file(tmp_path)
+
+        assert (result.attempted, result.success) == (True, True)
+        assert all((tmp_path / AGENT_DIR / name).is_file() for name in AGENT_FILES)
+
+    def test_download_models_reports_success_failure_and_absence(self) -> None:
+        good = FakeModelChecker(cached=False)
+        bad = FakeModelChecker(cached=False, download_failure=RuntimeError("network down"))
+
+        assert _service(model_checker=good).download_models().success is True
+        assert good.downloads == 1
+        failed = _service(model_checker=bad).download_models()
+        assert (failed.attempted, failed.success) == (True, False)
+        assert "network down" in failed.message
+        absent = _service().download_models()
+        assert (absent.attempted, absent.success) == (False, False)
+
+    def test_repairs_without_their_adapters_are_not_attempted(self, tmp_path: Path) -> None:
+        bare = DoctorService()
+
+        for result in (bare.rebuild_manifest(tmp_path), bare.recreate_folders(tmp_path)):
+            assert (result.attempted, result.success) == (False, False)
+            assert "not available" in result.message.lower()
+
+
+def _diagnose(service: DoctorService, root: Path) -> ProjectReport:
+    report = service.check_project(root)
+    assert report is not None
+    return report
+
+
+class TestRemediation:
+    def test_auto_repair_fixes_manifest_folders_and_agents_on_disk(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / ".nest" / "manifest.json").unlink()
+        (tmp_path / "_nest_sources").rmdir()
+        (tmp_path / "_nest_context").rmdir()
+        (tmp_path / AGENT_DIR / AGENT_FILES[1]).unlink()
+        service = _service()
+
+        report = service.remediate_issues_auto(tmp_path, _env(), None, _diagnose(service, tmp_path))
+
+        assert [r.issue for r in report.results] == [
+            "missing_folders",
+            "corrupt_manifest",
+            "missing_agent_file",
         ]
-        report = RemediationReport(results=results)
-
         assert report.all_succeeded is True
-        assert report.any_attempted is True
-        assert len(report.results) == 2
+        assert _diagnose(service, tmp_path).all_pass is True
 
-    def test_remediation_report_partial_failure(self) -> None:
-        """RemediationReport should detect partial failures."""
-        from nest.services.doctor_service import RemediationReport, RemediationResult
+    def test_auto_repair_does_nothing_for_a_healthy_project(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        service = _service()
+        before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
-        results = [
-            RemediationResult("manifest", True, True, "Success"),
-            RemediationResult("models", True, False, "Failed"),
-        ]
-        report = RemediationReport(results=results)
+        report = service.remediate_issues_auto(tmp_path, _env(), None, _diagnose(service, tmp_path))
 
+        assert report.results == []
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+    def test_a_failed_repair_does_not_stop_the_later_ones(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / ".nest" / "manifest.json").write_text("{broken", encoding="utf-8")
+        (tmp_path / AGENT_DIR / AGENT_FILES[0]).unlink()
+        service = _service(manifest_adapter=FailingSaveManifest())
+
+        report = service.remediate_issues_auto(tmp_path, _env(), None, _diagnose(service, tmp_path))
+
+        manifest_result, agent_result = report.results
+        assert manifest_result.issue == "corrupt_manifest"
+        assert manifest_result.success is False
+        assert "read-only" in manifest_result.message
+        assert agent_result.issue == "missing_agent_file"
+        assert agent_result.success is True
+        assert (tmp_path / AGENT_DIR / AGENT_FILES[0]).is_file()
         assert report.all_succeeded is False
-        assert report.any_attempted is True
 
-    def test_remediation_report_none_attempted(self) -> None:
-        """RemediationReport should detect when nothing attempted."""
-        from nest.services.doctor_service import RemediationReport, RemediationResult
+    def test_uncached_models_are_downloaded_first(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / AGENT_DIR / AGENT_FILES[0]).unlink()
+        checker = FakeModelChecker(cached=False, cache_status="not_created")
+        service = _service(model_checker=checker)
+        models = service.check_ml_models()
 
-        results = [
-            RemediationResult("manifest", False, False, "User declined"),
-            RemediationResult("folders", False, False, "User declined"),
-        ]
-        report = RemediationReport(results=results)
-
-        assert report.all_succeeded is True  # None failed because none attempted
-        assert report.any_attempted is False
-
-    def test_remediation_report_empty(self) -> None:
-        """RemediationReport should handle empty results."""
-        from nest.services.doctor_service import RemediationReport
-
-        report = RemediationReport(results=[])
-
-        assert report.all_succeeded is True  # Vacuous truth
-        assert report.any_attempted is False
-
-
-class TestRemediationMethods:
-    """Tests for DoctorService remediation methods."""
-
-    def test_recreate_folders_both_exist(self, tmp_path: Path) -> None:
-        """recreate_folders() should report no action when both exist."""
-        from nest.services.doctor_service import DoctorService, RemediationResult
-
-        mock_fs = MagicMock()
-        mock_fs.exists.side_effect = lambda p: True
-
-        service = DoctorService(filesystem=mock_fs)
-        result = service.recreate_folders(tmp_path)
-
-        assert isinstance(result, RemediationResult)
-        assert result.issue == "missing_folders"
-        assert result.attempted is False
-        assert result.success is True
-        assert "already exist" in result.message.lower()
-
-    def test_recreate_folders_creates_missing(self, tmp_path: Path) -> None:
-        """recreate_folders() should create missing folders."""
-        from nest.services.doctor_service import DoctorService
-
-        mock_fs = MagicMock()
-        mock_fs.exists.return_value = False
-
-        service = DoctorService(filesystem=mock_fs)
-        result = service.recreate_folders(tmp_path)
-
-        assert result.attempted is True
-        assert result.success is True
-        # Should have called create_directory for both folders
-        assert mock_fs.create_directory.call_count == 2
-
-    def test_regenerate_agent_file_success(self, tmp_path: Path) -> None:
-        """regenerate_agent_file() should use AgentWriterProtocol.generate_all()."""
-        from nest.core.paths import AGENT_DIR
-        from nest.services.doctor_service import DoctorService
-
-        mock_writer = MagicMock()
-        service = DoctorService(agent_writer=mock_writer)
-
-        result = service.regenerate_agent_file(tmp_path)
-
-        assert result.attempted is True
-        assert result.success is True
-        assert "regenerated" in result.message.lower()
-        mock_writer.generate_all.assert_called_once_with(tmp_path / AGENT_DIR)
-
-    def test_download_models_when_checker_none(self, tmp_path: Path) -> None:
-        """download_models() should fail gracefully when no model checker."""
-        from nest.services.doctor_service import DoctorService, RemediationResult
-
-        service = DoctorService(model_checker=None)
-        result = service.download_models()
-
-        assert isinstance(result, RemediationResult)
-        assert result.attempted is False
-        assert result.success is False
-        assert "not available" in result.message.lower() or "no checker" in result.message.lower()
-
-    def test_download_models_success(self) -> None:
-        """download_models() should trigger model download."""
-        from nest.services.doctor_service import DoctorService
-
-        mock_checker = MagicMock()
-        mock_checker.download_if_needed.return_value = True
-
-        service = DoctorService(model_checker=mock_checker)
-        result = service.download_models()
-
-        assert result.attempted is True
-        assert result.success is True
-        assert mock_checker.download_if_needed.called
-
-
-class TestRebuildManifest:
-    """Tests for DoctorService.rebuild_manifest()."""
-
-    def test_rebuild_manifest_no_manifest_adapter(self, tmp_path: Path) -> None:
-        """rebuild_manifest() should fail when no manifest adapter."""
-        from nest.services.doctor_service import DoctorService
-
-        service = DoctorService(manifest_adapter=None)
-        result = service.rebuild_manifest(tmp_path)
-
-        assert result.attempted is False
-        assert result.success is False
-        assert "not available" in result.message.lower()
-
-    def test_rebuild_manifest_no_filesystem_adapter(self, tmp_path: Path) -> None:
-        """rebuild_manifest() should fail when no filesystem adapter."""
-        from nest.services.doctor_service import DoctorService
-
-        mock_manifest = MagicMock()
-        service = DoctorService(manifest_adapter=mock_manifest, filesystem=None)
-        result = service.rebuild_manifest(tmp_path)
-
-        assert result.attempted is False
-        assert result.success is False
-        assert "not available" in result.message.lower()
-
-    def test_rebuild_manifest_empty_sources(self, tmp_path: Path) -> None:
-        """rebuild_manifest() should create empty manifest when no sources."""
-        from nest.services.doctor_service import DoctorService
-
-        mock_manifest = MagicMock()
-        mock_fs = MagicMock()
-        mock_fs.exists.return_value = False
-
-        service = DoctorService(manifest_adapter=mock_manifest, filesystem=mock_fs)
-
-        result = service.rebuild_manifest(tmp_path)
-
-        assert result.attempted is True
-        assert result.success is True
-        assert "empty" in result.message.lower() or "no sources" in result.message.lower()
-
-    def test_rebuild_manifest_with_processed_files(self, tmp_path: Path) -> None:
-        """rebuild_manifest() should restore entries from processed files."""
-        from nest.services.doctor_service import DoctorService
-
-        # Create real directories and files
-        sources_dir = tmp_path / "_nest_sources"
-        context_dir = tmp_path / "_nest_context"
-        sources_dir.mkdir()
-        context_dir.mkdir()
-
-        # Create source file
-        source_file = sources_dir / "doc.pdf"
-        source_file.write_text("dummy content")
-
-        # Create matching processed output
-        output_file = context_dir / "doc.md"
-        output_file.write_text("# Processed content")
-
-        mock_manifest = MagicMock()
-        mock_fs = MagicMock()
-        mock_fs.list_files.return_value = [source_file]
-        mock_fs.exists.return_value = True
-
-        service = DoctorService(manifest_adapter=mock_manifest, filesystem=mock_fs)
-        result = service.rebuild_manifest(tmp_path)
-
-        assert result.attempted is True
-        assert result.success is True
-        assert "1 files restored" in result.message
-        assert mock_manifest.save.called
-
-
-class TestRemediateIssuesAuto:
-    """Tests for DoctorService.remediate_issues_auto() orchestration."""
-
-    def test_auto_fixes_multiple_issues(self, tmp_path: Path) -> None:
-        """remediate_issues_auto() should fix folders, manifest, and agent file."""
-        mock_fs = MagicMock()
-        mock_fs.exists.return_value = False
-        mock_manifest = MagicMock()
-        mock_manifest.exists.return_value = False
-        mock_writer = MagicMock()
-
-        service = DoctorService(
-            manifest_adapter=mock_manifest,
-            filesystem=mock_fs,
-            agent_writer=mock_writer,
+        report = service.remediate_issues_auto(
+            tmp_path, _env(), models, _diagnose(service, tmp_path)
         )
 
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-        project_report = ProjectReport(
-            status=ProjectStatus(
-                manifest_status="missing",
-                manifest_version=None,
-                current_version="1.0.0",
-                agent_file_present=False,
-                folders_status="both_missing",
-                meta_folder_present=True,
-                legacy_layout_detected=False,
-                suggestions=[],
-            )
-        )
+        assert [r.issue for r in report.results] == ["missing_models", "missing_agent_file"]
+        assert checker.downloads == 1
 
-        report = service.remediate_issues_auto(tmp_path, env_report, None, project_report)
+    def test_interactive_repair_asks_per_issue_and_leaves_declined_ones_alone(
+        self, tmp_path: Path
+    ) -> None:
+        _make_project(tmp_path)
+        (tmp_path / "_nest_sources").rmdir()
+        (tmp_path / AGENT_DIR / AGENT_FILES[0]).unlink()
+        service = _service()
+        asked: list[str] = []
 
-        assert report.any_attempted is True
-        assert len(report.results) == 3
-        assert mock_fs.create_directory.called
-        assert mock_manifest.save.called
-        assert mock_writer.generate_all.called
-
-    def test_auto_skips_when_no_issues(self, tmp_path: Path) -> None:
-        """remediate_issues_auto() should return empty when no issues."""
-        service = DoctorService()
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-        project_report = ProjectReport(
-            status=ProjectStatus(
-                manifest_status="valid",
-                manifest_version="1.0.0",
-                current_version="1.0.0",
-                agent_file_present=True,
-                folders_status="intact",
-                meta_folder_present=True,
-                legacy_layout_detected=False,
-                suggestions=[],
-            )
-        )
-
-        report = service.remediate_issues_auto(tmp_path, env_report, None, project_report)
-
-        assert report.any_attempted is False
-        assert len(report.results) == 0
-
-
-class TestRemediateIssuesInteractive:
-    """Tests for DoctorService.remediate_issues_interactive() orchestration."""
-
-    def test_interactive_prompts_for_each_issue(self, tmp_path: Path) -> None:
-        """remediate_issues_interactive() should prompt for each fixable issue."""
-        mock_fs = MagicMock()
-        mock_fs.exists.return_value = False
-        mock_manifest = MagicMock()
-        mock_manifest.exists.return_value = False
-        mock_writer = MagicMock()
-
-        confirm_calls: list[str] = []
-
-        def mock_confirm(msg: str) -> bool:
-            confirm_calls.append(msg)
-            return True
-
-        service = DoctorService(
-            manifest_adapter=mock_manifest,
-            filesystem=mock_fs,
-            agent_writer=mock_writer,
-        )
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-        project_report = ProjectReport(
-            status=ProjectStatus(
-                manifest_status="missing",
-                manifest_version=None,
-                current_version="1.0.0",
-                agent_file_present=False,
-                folders_status="both_missing",
-                meta_folder_present=True,
-                legacy_layout_detected=False,
-                suggestions=[],
-            )
-        )
+        def decline_folders(prompt: str) -> bool:
+            asked.append(prompt)
+            return "folders" not in prompt
 
         report = service.remediate_issues_interactive(
-            tmp_path,
-            env_report,
-            None,
-            project_report,
-            confirm_callback=mock_confirm,
+            tmp_path, _env(), None, _diagnose(service, tmp_path), decline_folders
         )
 
-        assert len(confirm_calls) == 3
+        assert asked == ["Recreate missing project folders?", "Regenerate agent files?"]
+        folders, agent = report.results
+        assert (folders.attempted, folders.message) == (False, "User declined")
+        assert agent.success is True
+        assert not (tmp_path / "_nest_sources").exists()
+        assert (tmp_path / AGENT_DIR / AGENT_FILES[0]).is_file()
         assert report.any_attempted is True
-        assert len(report.results) == 3
 
-    def test_interactive_user_declines_all(self, tmp_path: Path) -> None:
-        """remediate_issues_interactive() should respect user declining fixes."""
-        service = DoctorService(
-            filesystem=MagicMock(),
-            manifest_adapter=MagicMock(),
-        )
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-        project_report = ProjectReport(
-            status=ProjectStatus(
-                manifest_status="missing",
-                manifest_version=None,
-                current_version="1.0.0",
-                agent_file_present=False,
-                folders_status="both_missing",
-                meta_folder_present=True,
-                legacy_layout_detected=False,
-                suggestions=[],
-            )
-        )
+    def test_declining_everything_changes_nothing(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / ".nest" / "manifest.json").unlink()
+        service = _service()
 
         report = service.remediate_issues_interactive(
-            tmp_path,
-            env_report,
-            None,
-            project_report,
-            confirm_callback=lambda msg: False,
+            tmp_path, _env(), None, _diagnose(service, tmp_path), lambda prompt: False
         )
 
         assert report.any_attempted is False
-        assert all(not r.attempted for r in report.results)
+        assert not (tmp_path / ".nest" / "manifest.json").exists()
 
-    def test_interactive_confirm_callback_controls_all_fixes(self, tmp_path: Path) -> None:
-        """remediate_issues_interactive() should use confirm_callback for all fixes."""
-        confirm_calls: list[str] = []
+    def test_legacy_metadata_is_migrated_into_the_meta_directory(self, tmp_path: Path) -> None:
+        _make_project(tmp_path)
+        (tmp_path / ".nest" / "manifest.json").rename(tmp_path / ".nest_manifest.json")
+        service = _service()
+        diagnosis = _diagnose(service, tmp_path)
+        assert diagnosis.status.legacy_layout_detected is True
 
-        def mock_confirm(msg: str) -> bool:
-            confirm_calls.append(msg)
-            return True
+        report = service.remediate_issues_auto(tmp_path, _env(), None, diagnosis)
 
-        mock_fs = MagicMock()
-        mock_fs.exists.return_value = False
-        mock_manifest = MagicMock()
-        mock_manifest.exists.return_value = False
-        mock_writer = MagicMock()
-
-        service = DoctorService(
-            manifest_adapter=mock_manifest,
-            filesystem=mock_fs,
-            agent_writer=mock_writer,
-        )
-
-        env_report = EnvironmentReport(
-            python=EnvironmentStatus("Python", "pass", "3.11.5"),
-            uv=EnvironmentStatus("uv", "pass", "0.4.12"),
-            nest=EnvironmentStatus("Nest", "pass", "1.0.0"),
-        )
-        project_report = ProjectReport(
-            status=ProjectStatus(
-                manifest_status="missing",
-                manifest_version=None,
-                current_version="1.0.0",
-                agent_file_present=False,
-                folders_status="intact",
-                meta_folder_present=True,
-                legacy_layout_detected=False,
-                suggestions=[],
-            )
-        )
-
-        report = service.remediate_issues_interactive(
-            tmp_path,
-            env_report,
-            None,
-            project_report,
-            confirm_callback=mock_confirm,
-        )
-
-        assert len(confirm_calls) >= 2
-        assert report.any_attempted is True
-
-
-def test_doctor_service_uses_standard_logger():
-    """AC3: Verify doctor service doesn't hardcode 'nest.errors' logger name."""
-    import nest.services.doctor_service
-
-    assert nest.services.doctor_service.logger.name == "nest.services.doctor_service"
+        assert "legacy_layout" in [r.issue for r in report.results]
+        assert not (tmp_path / ".nest_manifest.json").exists()
+        assert (tmp_path / ".nest" / "manifest.json").is_file()

@@ -43,3 +43,12 @@ Rules:
 - Arrange-Act-Assert structure. No tautological assertions.
 - Every bug fix starts with a failing test that reproduces it, at the highest level that can (E2E when the bug is user-visible).
 - Never run `nest init` or `nest sync` in the repository root. CLI behavior is verified through E2E tests, which run in isolated temporary workspaces.
+- Each behavior has one primary owner seam; add a second layer only for a distinct failure.
+  - E2E (real CLI subprocess): native Docling/OCR compatibility, output flushing and exit status, OS links and teardown, a few full journeys, and the `live_llm` canaries. Not extension matrices or repeated setup per assertion.
+  - Project integration (public `app` or service, real directory and adapters): agreement between discovery, output, manifest, cleanup, index and glossary across runs.
+  - Service: preparation decisions, failure isolation, retry eligibility, progress and returned results, with the processor, provider, downloader or process runner injected at its protocol. Not private methods or internal call order.
+  - Adapter, core, UI: bytes, paths, wire requests, error translation, pure boundary cases, rendered counts and guidance. Not `hasattr`, decorator flags, constructor arguments echoed back, or fakes asserting their own hardcoded output.
+- Tests are credential-free and workspace-isolated by default: `tests/conftest.py` strips `NEST_*`, `OPENAI_*` and `AZURE_OPENAI_*` variables, redirects user configuration, and starts each test in its own temporary directory. Supply loopback provider settings per invocation, never by mutating process globals.
+- Exactly two tests reach a live provider (one text, one vision). They carry `live_llm`, set endpoint and models explicitly, take only the key from `NEST_LLM_API_KEY`, and skip with a visible reason when it is absent.
+- Tests must be safe under `pytest-xdist` (`-n auto`): no shared fixed ports, paths or process-global state.
+- Every test under `tests/e2e/` carries the `e2e` marker, enforced at collection.

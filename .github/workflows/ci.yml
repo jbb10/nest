@@ -108,13 +108,22 @@ jobs:
         run: uv sync --dev
 
       - name: Run unit & integration tests
-        run: make test
+        run: make test JUNIT_DIR=test-reports
+
+      - name: Upload test durations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-unit
+          path: test-reports/unit.xml
+          if-no-files-found: ignore
 
   # ── End-to-end tests ─────────────────────────────────────────────────────────
   # Full e2e suite against real Docling. Requires ~2.5 GB of ML models, which we
   # cache between runs. Runs on all supported platforms (public repo = free).
   # windows needs UTF-8 mode for Rich.
-  # LLM-gated e2e tests use the shared test proxy configured in tests/e2e/conftest.py.
+  # Only the `live_llm` canaries reach the shared test proxy (key from NEST_LLM_API_KEY);
+  # every other test runs without LLM credentials. Tests run in parallel with pytest-xdist (4 workers, one per runner vCPU).
   e2e:
     name: E2E tests (${{ matrix.os }})
     strategy:
@@ -177,9 +186,19 @@ jobs:
 
       - name: Run end-to-end tests
         shell: bash
-        run: make test-e2e E2E_TIMEOUT=180
+        run: make test-e2e E2E_TIMEOUT=180 JUNIT_DIR=test-reports
         env:
+          # Only this step receives the key: the two live_llm canaries use it and
+          # skip with a visible reason on forks and dependabot runs without secrets.
           NEST_LLM_API_KEY: ${{ secrets.NEST_AI_API_KEY }}
+
+      - name: Upload test durations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-e2e-${{ runner.os }}
+          path: test-reports/e2e.xml
+          if-no-files-found: ignore
 
   # ── Install smoke: test what users actually install ─────────────────────────
   # `uv tool install` ignores uv.lock and resolves the newest versions the

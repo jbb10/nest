@@ -31,3 +31,4 @@ node_modules/
 DELETE/
 # Nest - per-machine runtime artifacts
 .nest/errors.log
+test-reports/

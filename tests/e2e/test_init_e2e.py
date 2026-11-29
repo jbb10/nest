@@ -14,58 +14,30 @@ from .conftest import run_cli
 class TestInitE2E:
     """E2E tests for nest init command."""
 
-    def test_init_creates_expected_structure(self, fresh_temp_dir):
-        """Test that init creates required directories and manifest.
+    def test_init_into_a_target_directory_then_refuses_a_second_init(self, fresh_temp_dir):
+        """`--dir` initializes only the target, and a second init leaves it untouched."""
+        cwd = fresh_temp_dir / "cwd"
+        target = fresh_temp_dir / "project"
+        cwd.mkdir()
+        target.mkdir()
 
-        Given nest init is run via subprocess
-        When the command completes
-        Then exit code is 0
-        And _nest_sources/ exists and is empty
-        And _nest_context/ exists and is empty
-        And .nest/manifest.json exists with valid JSON
-        """
-        # Act
-        result = run_cli(["init"], cwd=fresh_temp_dir)
+        first = run_cli(["init", "--dir", str(target)], cwd=cwd)
 
-        # Assert exit code
-        assert result.exit_code == 0, f"Init failed: {result.stderr}"
+        assert first.exit_code == 0, first.stderr
+        assert "initialized" in first.stdout.lower()
+        assert list(cwd.iterdir()) == []
+        assert list((target / "_nest_sources").iterdir()) == []
+        assert list((target / "_nest_context").iterdir()) == []
+        manifest = target / ".nest" / "manifest.json"
+        assert {"nest_version", "files"} <= json.loads(manifest.read_text("utf-8")).keys()
+        for git_file in (".gitignore", ".gitattributes"):
+            assert b"\r" not in (target / git_file).read_bytes()
+        agent_file = target / ".github" / "agents" / "nest.agent.md"
+        assert agent_file.is_file()
+        before = {p: p.read_bytes() for p in (manifest, agent_file)}
 
-        # Assert raw_inbox exists and is empty
-        raw_inbox = fresh_temp_dir / "_nest_sources"
-        assert raw_inbox.exists(), "_nest_sources directory should exist"
-        assert raw_inbox.is_dir(), "_nest_sources should be a directory"
-        assert list(raw_inbox.iterdir()) == [], "_nest_sources should be empty"
+        second = run_cli(["init", "--dir", str(target)], cwd=cwd)
 
-        # Assert processed_context exists and is empty
-        processed_context = fresh_temp_dir / "_nest_context"
-        assert processed_context.exists(), "_nest_context directory should exist"
-        assert processed_context.is_dir(), "_nest_context should be a directory"
-        assert list(processed_context.iterdir()) == [], "_nest_context should be empty"
-
-        # Assert manifest exists with valid JSON
-        manifest_path = fresh_temp_dir / ".nest" / "manifest.json"
-        assert manifest_path.exists(), ".nest/manifest.json should exist"
-
-        # Parse and validate manifest content
-        manifest_content = manifest_path.read_text()
-        manifest = json.loads(manifest_content)
-
-        assert "nest_version" in manifest, "Manifest should contain nest_version"
-        assert "files" in manifest, "Manifest should contain files"
-
-    def test_init_output_shows_success(self, fresh_temp_dir):
-        """Test that init displays success message."""
-        # Act
-        result = run_cli(["init"], cwd=fresh_temp_dir)
-
-        # Assert
-        assert result.exit_code == 0
-        assert "initialized" in result.stdout.lower()
-
-    def test_init_rejects_positional_argument(self, fresh_temp_dir):
-        """Test that init rejects unexpected positional arguments."""
-        result = run_cli(["init", "SomeName"], cwd=fresh_temp_dir)
-
-        assert result.exit_code == 2, (
-            f"Expected exit code 2 for unexpected arg, got {result.exit_code}"
-        )
+        assert second.exit_code == 1, second.stdout + second.stderr
+        assert "already" in (second.stdout + second.stderr).lower()
+        assert {p: p.read_bytes() for p in before} == before

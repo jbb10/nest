@@ -49,6 +49,7 @@ def _run_probe(args: list[str], work_dir: Path) -> subprocess.CompletedProcess[s
         capture_output=True,
         text=True,
         timeout=60,
+        cwd=work_dir,
         env=env,
     )
 

@@ -64,113 +64,34 @@ class TestSyncProgress:
             progress.set_activity("Converting 1/2: report.pdf")
             assert "Converting 1/2: report.pdf" in output.getvalue()
 
-    def test_sync_progress_initializes_with_total(self) -> None:
-        """Test progress bar starts with correct total."""
+    def test_final_render_reports_all_files_completed_out_of_the_total(self) -> None:
         output = StringIO()
-        console = Console(file=output, force_terminal=True)
-
-        progress = SyncProgress(console=console)
-        progress.start(total=10)
-        progress.finish()
-
-        # Progress should render something
-        result = output.getvalue()
-        assert result != ""
-
-    def test_sync_progress_advances_correctly(self) -> None:
-        """Test progress bar advances on each file."""
-        output = StringIO()
-        console = Console(file=output, force_terminal=True)
-
-        progress = SyncProgress(console=console)
-        progress.start(total=3)
-
-        progress.advance("file1.pdf")
-        progress.advance("file2.pdf")
-        progress.advance("file3.pdf")
-
-        progress.finish()
-
-        result = output.getvalue()
-        # Progress should have rendered output
-        assert result != ""
-
-    def test_sync_progress_shows_current_file(self) -> None:
-        """Test progress displays current file being processed."""
-        output = StringIO()
-        console = Console(file=output, force_terminal=True, width=120)
-
-        progress = SyncProgress(console=console)
-        progress.start(total=5)
-
-        progress.advance("contract.pdf")
-
-        progress.finish()
-
-        # The file name should appear in output
-        result = output.getvalue()
-        assert "contract.pdf" in result
-
-    def test_sync_progress_context_manager(self) -> None:
-        """Test progress works as context manager."""
-        output = StringIO()
-        console = Console(file=output, force_terminal=True)
+        console = Console(file=output, force_terminal=False, width=120)
 
         with SyncProgress(console=console) as progress:
-            progress.start(total=2)
-            progress.advance("test.pdf")
-            progress.advance("test2.pdf")
+            progress.start(total=3)
+            for name in ("file1.pdf", "file2.pdf", "file3.pdf"):
+                progress.advance(name)
 
-        result = output.getvalue()
-        assert result != ""
+        assert "100% (3/3)" in output.getvalue()
 
-    def test_sync_progress_shows_count(self) -> None:
-        """Test progress shows count of completed files."""
+    def test_current_file_falls_back_to_the_advanced_filename(self) -> None:
         output = StringIO()
-        console = Console(file=output, force_terminal=True, width=120)
+        console = Console(file=output, force_terminal=False, width=120)
 
-        progress = SyncProgress(console=console)
-        progress.start(total=10)
+        with SyncProgress(console=console) as progress:
+            progress.start(total=5)
+            progress.advance("contract.pdf")
 
-        for i in range(5):
-            progress.advance(f"file{i}.pdf")
+        assert "contract.pdf" in output.getvalue()
 
-        progress.finish()
-
-        result = output.getvalue()
-        # Should show some fraction (5/10 or similar)
-        assert result != ""
-
-    def test_sync_progress_can_be_disabled(self) -> None:
-        """Test progress can be created with disabled=True for quiet mode."""
+    def test_disabled_progress_prints_nothing(self) -> None:
         output = StringIO()
         console = Console(file=output, force_terminal=True)
 
-        progress = SyncProgress(console=console, disabled=True)
-        progress.start(total=10)
-        progress.set_activity("Converting document 1 of 10", "file.pdf")
-        progress.advance("file.pdf")
-        progress.finish()
+        with SyncProgress(console=console, disabled=True) as progress:
+            progress.start(total=10)
+            progress.set_activity("Converting document 1 of 10", "file.pdf")
+            progress.advance("file.pdf")
+
         assert output.getvalue() == ""
-
-        # Should not produce visible progress output when disabled
-        # (Rich progress with disable=True produces minimal output)
-
-
-class TestSyncProgressProtocol:
-    """Tests for progress callback protocol compatibility."""
-
-    def test_progress_has_required_methods(self) -> None:
-        """Test SyncProgress has all required methods for callback."""
-        output = StringIO()
-        console = Console(file=output, force_terminal=True)
-
-        progress = SyncProgress(console=console)
-
-        # Verify required methods exist
-        assert hasattr(progress, "start")
-        assert hasattr(progress, "advance")
-        assert hasattr(progress, "finish")
-        assert callable(progress.start)
-        assert callable(progress.advance)
-        assert callable(progress.finish)

@@ -1,104 +1,53 @@
-"""Tests for SubprocessRunnerAdapter.
+"""Tests for SubprocessRunnerAdapter running real Python child processes."""
 
-Covers AC6: SubprocessRunnerProtocol satisfaction, arg passthrough,
-error propagation, and default timeout.
-"""
+from __future__ import annotations
 
 import subprocess
-from unittest.mock import MagicMock, patch
+import sys
 
 import pytest
 
-from nest.adapters.protocols import SubprocessRunnerProtocol
-from nest.adapters.subprocess_runner import UV_DEFAULT_TIMEOUT, SubprocessRunnerAdapter
+from nest.adapters.subprocess_runner import SubprocessRunnerAdapter
+
+_SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
 
 
-class TestProtocolSatisfaction:
-    """AC6: SubprocessRunnerAdapter satisfies SubprocessRunnerProtocol."""
+def test_run_passes_argv_literally_and_captures_output() -> None:
+    script = "import sys; print(sys.argv[1:]); print('oops', file=sys.stderr)"
+    args = ["two words", "$HOME", "*"]
 
-    def test_isinstance_check(self) -> None:
-        adapter = SubprocessRunnerAdapter()
-        assert isinstance(adapter, SubprocessRunnerProtocol)
+    result = SubprocessRunnerAdapter().run([sys.executable, "-c", script, *args])
 
-
-class TestRun:
-    """AC6: run() passes args through to subprocess.run."""
-
-    @patch("nest.adapters.subprocess_runner.subprocess.run")
-    def test_passes_args_to_subprocess(self, mock_run: MagicMock) -> None:
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=["uv", "tool", "install", "--force", "pkg@v1.0.0"],
-            returncode=0,
-            stdout="ok",
-            stderr="",
-        )
-        adapter = SubprocessRunnerAdapter()
-        result = adapter.run(["uv", "tool", "install", "--force", "pkg@v1.0.0"])
-
-        mock_run.assert_called_once_with(
-            ["uv", "tool", "install", "--force", "pkg@v1.0.0"],
-            capture_output=True,
-            text=True,
-            timeout=UV_DEFAULT_TIMEOUT,
-            check=True,
-        )
-        assert result.returncode == 0
-
-    @patch("nest.adapters.subprocess_runner.subprocess.run")
-    def test_uses_custom_timeout(self, mock_run: MagicMock) -> None:
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=["cmd"], returncode=0, stdout="", stderr=""
-        )
-        adapter = SubprocessRunnerAdapter()
-        adapter.run(["cmd"], timeout=60)
-
-        mock_run.assert_called_once_with(
-            ["cmd"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-
-    @patch("nest.adapters.subprocess_runner.subprocess.run")
-    def test_uses_constructor_default_timeout(self, mock_run: MagicMock) -> None:
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=["cmd"], returncode=0, stdout="", stderr=""
-        )
-        adapter = SubprocessRunnerAdapter(default_timeout=30)
-        adapter.run(["cmd"])
-
-        mock_run.assert_called_once_with(
-            ["cmd"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
-
-    def test_default_timeout_is_120(self) -> None:
-        assert UV_DEFAULT_TIMEOUT == 120  # noqa: PLR2004
+    assert result.returncode == 0
+    assert result.stdout.strip() == repr(args)
+    assert result.stderr.strip() == "oops"
 
 
-class TestErrorPropagation:
-    """AC6: run() propagates subprocess errors."""
+def test_nonzero_exit_raises_with_status_and_streams() -> None:
+    script = "import sys; print('out'); print('bad', file=sys.stderr); sys.exit(7)"
 
-    @patch("nest.adapters.subprocess_runner.subprocess.run")
-    def test_propagates_called_process_error(self, mock_run: MagicMock) -> None:
-        mock_run.side_effect = subprocess.CalledProcessError(
-            returncode=1, cmd=["uv", "tool", "install"], stderr="failed"
-        )
-        adapter = SubprocessRunnerAdapter()
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        SubprocessRunnerAdapter().run([sys.executable, "-c", script])
 
-        with pytest.raises(subprocess.CalledProcessError) as exc_info:
-            adapter.run(["uv", "tool", "install"])
+    assert exc_info.value.returncode == 7
+    assert exc_info.value.stdout.strip() == "out"
+    assert exc_info.value.stderr.strip() == "bad"
 
-        assert exc_info.value.returncode == 1
 
-    @patch("nest.adapters.subprocess_runner.subprocess.run")
-    def test_propagates_timeout_expired(self, mock_run: MagicMock) -> None:
-        mock_run.side_effect = subprocess.TimeoutExpired(cmd=["uv", "tool", "install"], timeout=120)
-        adapter = SubprocessRunnerAdapter()
+def test_missing_executable_raises_file_not_found() -> None:
+    with pytest.raises(FileNotFoundError):
+        SubprocessRunnerAdapter().run(["nest-test-no-such-executable"])
 
-        with pytest.raises(subprocess.TimeoutExpired):
-            adapter.run(["uv", "tool", "install"])
+
+@pytest.mark.parametrize(
+    ("adapter", "timeout"),
+    [
+        (SubprocessRunnerAdapter(), 1),  # per-call override
+        (SubprocessRunnerAdapter(default_timeout=1), None),  # constructor default
+    ],
+)
+def test_child_exceeding_the_timeout_is_stopped(
+    adapter: SubprocessRunnerAdapter, timeout: int | None
+) -> None:
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.run(_SLEEP, timeout=timeout)

@@ -1,153 +1,109 @@
-"""Tests for config command CLI."""
+"""`nest config llm` against a real home directory and shell RC file.
+
+HOME and USERPROFILE point at a temporary directory and SHELL selects zsh, so the
+real shell detection and RC path resolution run on every platform.
+"""
 
 from pathlib import Path
-from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
-from nest.cli.config_cmd import _display_path, _mask_key
 from nest.cli.main import app
 
 runner = CliRunner()
 
 
-class TestMaskKey:
-    """Tests for API key masking helper."""
-
-    def test_mask_key_shows_last_four(self) -> None:
-        """Long key → shows last 4 chars."""
-        assert _mask_key("sk-1234567890abcdef") == "••••cdef"
-
-    def test_mask_key_short_key(self) -> None:
-        """Short key (≤4 chars) → fully masked."""
-        assert _mask_key("abc") == "••••"
-
-    def test_mask_key_exactly_four(self) -> None:
-        """Exactly 4 chars → fully masked."""
-        assert _mask_key("abcd") == "••••"
-
-    def test_mask_key_five_chars(self) -> None:
-        """5 chars → shows last 4."""
-        assert _mask_key("12345") == "••••2345"
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    return home
 
 
-class TestDisplayPath:
-    """Tests for path display helper."""
+def test_config_llm_help_lists_remove_option() -> None:
+    result = runner.invoke(app, ["config", "llm", "--help"])
 
-    def test_display_path_replaces_home_with_tilde(self) -> None:
-        """Home directory is replaced with ~."""
-        home = Path.home()
-        path = home / ".zshrc"
-        assert _display_path(path) == "~/.zshrc"
-
-    def test_display_path_nested(self) -> None:
-        """Nested path under home gets ~ prefix."""
-        home = Path.home()
-        path = home / ".config" / "fish" / "config.fish"
-        assert _display_path(path) == "~/.config/fish/config.fish"
+    assert result.exit_code == 0
+    assert "--remove" in result.output
 
 
-class TestConfigAiHelp:
-    """Tests for config llm help text."""
+def test_config_llm_adds_reconfigures_and_removes_while_preserving_other_rc_content(
+    home: Path,
+) -> None:
+    rc = home / ".zshrc"
+    rc.write_text("export KEEP=1\n", encoding="utf-8")
 
-    def test_config_llm_help_shows_usage(self) -> None:
-        """'nest config llm --help' displays help text."""
-        result = runner.invoke(app, ["config", "llm", "--help"])
-        assert result.exit_code == 0
-        assert "--remove" in result.output
+    added = runner.invoke(
+        app,
+        ["config", "llm"],
+        input="https://myorg.openai.azure.com\nmy-deployment\nazure-key-123\n",
+    )
 
-    def test_config_help_shows_llm_subcommand(self) -> None:
-        """'nest config --help' lists 'llm' subcommand."""
-        result = runner.invoke(app, ["config", "--help"])
-        assert result.exit_code == 0
-        assert "llm" in result.output
+    assert added.exit_code == 0, added.output
+    assert "Shell: zsh" in added.output
+    assert "Added to ~/.zshrc" in added.output
+    assert "azure-key-123" not in added.output
+    content = rc.read_text(encoding="utf-8")
+    assert content.startswith("export KEEP=1\n")
+    assert 'export NEST_LLM_ENDPOINT="https://myorg.openai.azure.com"' in content
+    assert 'export NEST_LLM_MODEL="my-deployment"' in content
+    assert 'export NEST_LLM_API_KEY="azure-key-123"' in content
+    assert "NEST_LLM_PROVIDER" not in content
 
+    reconfigured = runner.invoke(
+        app, ["config", "llm"], input="https://api.openai.com/v1\nother-model\nsecond-key-9\n"
+    )
 
-class TestConfigAiRemove:
-    """Tests for config llm --remove flag."""
+    assert reconfigured.exit_code == 0, reconfigured.output
+    content = rc.read_text(encoding="utf-8")
+    assert content.count("NEST_LLM_API_KEY") == 1
+    assert 'export NEST_LLM_MODEL="other-model"' in content
+    assert "my-deployment" not in content
 
-    def test_config_llm_remove_no_block(self, tmp_path: Path) -> None:
-        """--remove with no block shows info message."""
-        rc_path = tmp_path / ".zshrc"
-        rc_path.write_text("# existing\n", encoding="utf-8")
+    removed = runner.invoke(app, ["config", "llm", "--remove"])
 
-        with (
-            patch("nest.cli.config_cmd.ShellRCService.detect_shell", return_value="zsh"),
-            patch(
-                "nest.cli.config_cmd.ShellRCService.resolve_rc_path",
-                return_value=rc_path,
-            ),
-        ):
-            result = runner.invoke(app, ["config", "llm", "--remove"])
+    assert removed.exit_code == 0, removed.output
+    assert "LLM configuration removed from ~/.zshrc" in removed.output
+    assert rc.read_text(encoding="utf-8") == "export KEEP=1\n"
 
-        assert result.exit_code == 0
-        assert "No Nest LLM configuration found" in result.output
+    again = runner.invoke(app, ["config", "llm", "--remove"])
 
-    def test_config_llm_remove_with_block(self, tmp_path: Path) -> None:
-        """--remove with block shows success message."""
-        from nest.services.shell_rc_service import ShellRCService
-
-        rc_path = tmp_path / ".zshrc"
-        service = ShellRCService()
-        service.write_config(rc_path, "https://ep", "m", "k", "zsh")
-
-        with (
-            patch("nest.cli.config_cmd.ShellRCService.detect_shell", return_value="zsh"),
-            patch(
-                "nest.cli.config_cmd.ShellRCService.resolve_rc_path",
-                return_value=rc_path,
-            ),
-        ):
-            result = runner.invoke(app, ["config", "llm", "--remove"])
-
-        assert result.exit_code == 0
-        assert "LLM configuration removed" in result.output
+    assert again.exit_code == 0
+    assert "No Nest LLM configuration found" in again.output
+    assert rc.read_text(encoding="utf-8") == "export KEEP=1\n"
 
 
-class TestConfigAiInteractive:
-    """Tests for config llm interactive flow."""
+@pytest.mark.parametrize(
+    ("key", "visible"),
+    [("abcd", None), ("12345", "2345"), ("sk-env-key-1234", "1234")],
+    ids=["four-chars-fully-masked", "five-chars-last-four", "long-key-last-four"],
+)
+def test_accepting_defaults_keeps_environment_values_and_never_prints_the_key(
+    home: Path, monkeypatch: pytest.MonkeyPatch, key: str, visible: str | None
+) -> None:
+    monkeypatch.setenv("NEST_LLM_ENDPOINT", "https://env.example/v1")
+    monkeypatch.setenv("NEST_LLM_MODEL", "env-model")
+    monkeypatch.setenv("NEST_LLM_API_KEY", key)
 
-    def test_config_llm_displays_shell_info(self, tmp_path: Path) -> None:
-        """Command outputs detected shell and RC file path."""
-        rc_path = tmp_path / ".zshrc"
+    result = runner.invoke(app, ["config", "llm"], input="\n\n\n")
 
-        with (
-            patch("nest.cli.config_cmd.ShellRCService.detect_shell", return_value="zsh"),
-            patch(
-                "nest.cli.config_cmd.ShellRCService.resolve_rc_path",
-                return_value=rc_path,
-            ),
-        ):
-            result = runner.invoke(
-                app,
-                ["config", "llm"],
-                input="https://api.openai.com/v1\ngpt-4o-mini\nsk-testkey123\n",
-            )
+    assert result.exit_code == 0, result.output
+    content = (home / ".zshrc").read_text(encoding="utf-8")
+    assert 'export NEST_LLM_ENDPOINT="https://env.example/v1"' in content
+    assert 'export NEST_LLM_MODEL="env-model"' in content
+    assert f'export NEST_LLM_API_KEY="{key}"' in content
+    assert f"[••••{visible or ''}]" in result.output
+    assert key not in result.output
 
-        assert result.exit_code == 0
-        assert "Shell: zsh" in result.output
-        assert "Added to" in result.output
 
-    def test_config_llm_writes_expected_exports_for_azure_endpoint(self, tmp_path: Path) -> None:
-        """Azure endpoint input writes standard Nest LLM env vars only."""
-        rc_path = tmp_path / ".zshrc"
+def test_unwritable_rc_file_exits_nonzero_naming_the_file(home: Path) -> None:
+    (home / ".zshrc").mkdir()
 
-        with (
-            patch("nest.cli.config_cmd.ShellRCService.detect_shell", return_value="zsh"),
-            patch(
-                "nest.cli.config_cmd.ShellRCService.resolve_rc_path",
-                return_value=rc_path,
-            ),
-        ):
-            result = runner.invoke(
-                app,
-                ["config", "llm"],
-                input=("https://myorg.openai.azure.com\nmy-deployment\nazure-key-123\n"),
-            )
+    result = runner.invoke(app, ["config", "llm"], input="https://ep\nm\nk\n")
 
-        assert result.exit_code == 0
-        content = rc_path.read_text(encoding="utf-8")
-        assert 'export NEST_LLM_ENDPOINT="https://myorg.openai.azure.com"' in content
-        assert 'export NEST_LLM_MODEL="my-deployment"' in content
-        assert 'export NEST_LLM_API_KEY="azure-key-123"' in content
-        assert "NEST_LLM_PROVIDER" not in content
+    assert result.exit_code == 1
+    assert "Cannot write to ~/.zshrc" in result.output

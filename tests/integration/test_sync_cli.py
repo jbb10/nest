@@ -1,124 +1,121 @@
-"""Integration tests for sync CLI with progress and summary.
+"""The real `nest sync` command in-process against a real project directory."""
 
-Tests end-to-end behavior of the sync command with Rich progress display
-and enhanced summary output.
-"""
-
-import json
+import hashlib
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
+from nest.adapters.manifest import ManifestAdapter
 from nest.cli.main import app
 
 runner = CliRunner()
 
 
-class TestSyncCLIIntegration:
-    """Integration tests for sync CLI command."""
-
-    def test_sync_displays_summary_on_completion(self, tmp_path: Path) -> None:
-        """Sync should display summary with counts on completion."""
-        # Setup minimal project
-        manifest = {
-            "nest_version": "1.0.0",
-            "project_name": "Test",
-            "files": {},
-        }
-        manifest_path = tmp_path / ".nest" / "manifest.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(manifest))
-
-        # Create raw_inbox and processed_context
-        (tmp_path / "raw_inbox").mkdir()
-        (tmp_path / "_nest_context").mkdir()
-
-        result = runner.invoke(app, ["sync", "--dir", str(tmp_path)])
-
-        # Should show sync complete summary
-        assert result.exit_code == 0
-        assert "Sync complete" in result.output
-        assert "Processed:" in result.output
-        assert "Skipped:" in result.output
-        assert "Orphans:" in result.output
-        assert "Index updated:" in result.output
-
-    def test_sync_summary_shows_all_counts(self, tmp_path: Path) -> None:
-        """Sync summary should display processed, skipped, failed counts."""
-        # Setup project
-        manifest = {
-            "nest_version": "1.0.0",
-            "project_name": "Test",
-            "files": {},
-        }
-        manifest_path = tmp_path / ".nest" / "manifest.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(manifest))
-
-        (tmp_path / "raw_inbox").mkdir()
-        (tmp_path / "_nest_context").mkdir()
-
-        result = runner.invoke(app, ["sync", "--dir", str(tmp_path)])
-
-        assert result.exit_code == 0
-        # All count lines should be present
-        assert "Processed:" in result.output
-        assert "Skipped:" in result.output
-        assert "Failed:" in result.output
-        assert "Orphans:" in result.output
-
-    def test_sync_dry_run_shows_preview(self, tmp_path: Path) -> None:
-        """Dry run should show preview without processing."""
-        # Setup project
-        manifest = {
-            "nest_version": "1.0.0",
-            "project_name": "Test",
-            "files": {},
-        }
-        manifest_path = tmp_path / ".nest" / "manifest.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(manifest))
-
-        (tmp_path / "raw_inbox").mkdir()
-        (tmp_path / "_nest_context").mkdir()
-
-        result = runner.invoke(app, ["sync", "--dry-run", "--dir", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert "Dry Run Preview" in result.output
-        assert "Would process:" in result.output
-        assert "Would skip:" in result.output
-        assert "Would remove:" in result.output
-
-    def test_sync_no_project_shows_error_with_action(self, tmp_path: Path) -> None:
-        """Sync without manifest should show error with instructions."""
-        result = runner.invoke(app, ["sync", "--dir", str(tmp_path)])
-
-        assert result.exit_code == 1
-        assert "No Nest project found" in result.output
-        assert "nest init" in result.output
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """Initialized-looking project with a nested text source and an unsupported archive."""
+    ManifestAdapter().create(tmp_path)
+    (tmp_path / "_nest_sources" / "team").mkdir(parents=True)
+    (tmp_path / "_nest_sources" / "team" / "notes.txt").write_bytes(b"team notes\n")
+    (tmp_path / "_nest_sources" / "archive.zip").write_bytes(b"PK\x03\x04")
+    return tmp_path
 
 
-class TestSyncProgressIntegration:
-    """Integration tests for sync progress bar."""
+def _summary_count(output: str, label: str) -> int:
+    line = next(line for line in output.splitlines() if line.strip().startswith(label))
+    return int(line.split(":", 1)[1].split()[0])
 
-    def test_sync_does_not_crash_with_progress(self, tmp_path: Path) -> None:
-        """Sync with progress bar should complete without errors."""
-        # Setup project
-        manifest = {
-            "nest_version": "1.0.0",
-            "project_name": "Test",
-            "files": {},
-        }
-        manifest_path = tmp_path / ".nest" / "manifest.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(manifest))
 
-        (tmp_path / "raw_inbox").mkdir()
-        (tmp_path / "_nest_context").mkdir()
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-        result = runner.invoke(app, ["sync", "--dir", str(tmp_path)])
 
-        # Should complete without crash
-        assert result.exit_code == 0
-        assert "Sync complete" in result.output
+def test_sync_copies_source_and_reports_numeric_summary(project: Path) -> None:
+    result = runner.invoke(app, ["sync", "--no-llm", "--dir", str(project)])
+
+    assert result.exit_code == 0, result.output
+    assert "Sync complete" in result.output
+    assert (project / "_nest_context" / "team" / "notes.txt").read_bytes() == b"team notes\n"
+    assert not (project / "_nest_context" / "archive.zip").exists()
+    assert _summary_count(result.output, "Processed:") == 1
+    assert _summary_count(result.output, "Failed:") == 0
+    assert _summary_count(result.output, "Orphans:") == 0
+
+    unchanged = runner.invoke(app, ["sync", "--no-llm", "--dir", str(project)])
+    assert unchanged.exit_code == 0, unchanged.output
+    assert _summary_count(unchanged.output, "Processed:") == 0
+    assert _summary_count(unchanged.output, "Skipped:") == 1
+
+
+def test_force_restores_a_tampered_destination(project: Path) -> None:
+    runner.invoke(app, ["sync", "--no-llm", "--dir", str(project)])
+    output = project / "_nest_context" / "team" / "notes.txt"
+    output.write_bytes(b"tampered\n")
+
+    assert runner.invoke(app, ["sync", "--no-llm", "--dir", str(project)]).exit_code == 0
+    assert output.read_bytes() == b"tampered\n"
+    forced = runner.invoke(app, ["sync", "--no-llm", "--force", "--dir", str(project)])
+
+    assert forced.exit_code == 0, forced.output
+    assert _summary_count(forced.output, "Processed:") == 1
+    assert output.read_bytes() == b"team notes\n"
+
+
+def test_dry_run_previews_pending_work_and_leaves_the_project_untouched(project: Path) -> None:
+    before = {p: _digest(p) for p in project.rglob("*") if p.is_file()}
+
+    result = runner.invoke(app, ["sync", "--dry-run", "--dir", str(project)])
+
+    assert result.exit_code == 0, result.output
+    assert "Dry Run Preview" in result.output
+    assert "Would process: 1 new, 0 modified" in result.output
+    assert "Would skip:    0 unchanged" in result.output
+    assert "Would remove:  0 orphans" in result.output
+    assert not (project / "_nest_context" / "team" / "notes.txt").exists()
+    after = {p: _digest(p) for p in project.rglob("*") if p.is_file()}
+    # Only the error log is excluded: its creation during preview is tracked separately.
+    assert {p: d for p, d in after.items() if p.name != "errors.log"} == before
+
+
+def test_invalid_flag_value_is_rejected_in_an_initialized_project(project: Path) -> None:
+    result = runner.invoke(app, ["sync", "--on-error", "explode", "--dir", str(project)])
+
+    assert result.exit_code == 2
+    assert "Must be 'skip' or 'fail'" in result.output
+    assert not (project / "_nest_context" / "team" / "notes.txt").exists()
+
+
+def test_sync_outside_a_project_names_the_missing_manifest(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["sync", "--dir", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "No Nest project found" in result.output
+    assert ".nest/manifest.json not found" in result.output
+    assert "nest init" in result.output
+
+
+def test_empty_sources_sync_reports_zero_documents(tmp_path: Path) -> None:
+    ManifestAdapter().create(tmp_path)
+    (tmp_path / "_nest_sources").mkdir()
+
+    result = runner.invoke(app, ["sync", "--no-llm", "--dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        _summary_count(result.output, "Processed:"),
+        _summary_count(result.output, "Failed:"),
+    ) == (0, 0)
+    assert list((tmp_path / "_nest_context").rglob("*")) == []
+
+
+def test_stale_pre_rename_variables_point_at_the_current_configuration_command(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NEST_AI_API_KEY", "sk-stale")
+    monkeypatch.setenv("NEST_AI_MODEL", "old-model")
+
+    result = runner.invoke(app, ["sync", "--dir", str(project)])
+
+    assert result.exit_code == 0, result.output
+    assert "not configured (NEST_AI_* ignored; run 'nest config llm')" in result.output

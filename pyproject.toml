@@ -47,6 +47,7 @@ pythonpath = ["src", "scripts"]
 addopts = "-v --tb=short"
 markers = [
     "e2e: End-to-end tests (require real Docling, may be slow)",
+    "live_llm: Live LLM canary; calls the real provider and needs NEST_LLM_API_KEY",
 ]
 
 [tool.pyright]
@@ -91,4 +92,5 @@ dev = [
     "python-pptx>=1.0.0",
     "openpyxl>=3.1.0",
     "deptry>=0.23.0",
+    "pytest-xdist>=3.8.0",
 ]

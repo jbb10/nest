@@ -8,28 +8,25 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import pytest
-from dotenv import load_dotenv
 
-# Load environment variables from .env (if present) so NEST_LLM_API_KEY and
-# other optional vars are picked up automatically during local development.
-load_dotenv()
+from support.llm_environment import LLM_ENV_PREFIXES
 
-# ── Default LLM test-proxy settings ────────────────────────────────────────────
-# The endpoint is an Azure-hosted test proxy. The API key MUST be provided via
-# the NEST_LLM_API_KEY environment variable (set as a GitHub Actions secret in
-# CI). LLM-gated tests will skip when the key is absent.
-_TEST_LLM_DEFAULTS: dict[str, str] = {
-    "NEST_LLM_ENDPOINT": "https://jbb-ai-proxy.azurewebsites.net/v1",
-    "NEST_LLM_MODEL": "gpt-6-luna",
-    "NEST_LLM_VISION_MODEL": "gpt-6-luna",
-}
+# ── Live LLM canary settings ───────────────────────────────────────────────────
+# Only tests marked `live_llm` reach a real provider. The endpoint and models are
+# fixed here; only the key comes from the environment. The key is captured at
+# import time because the autouse isolation fixture removes it from os.environ
+# before each test.
+_LIVE_LLM_ENDPOINT = "https://jbb-ai-proxy.azurewebsites.net/v1"
+_LIVE_LLM_MODEL = "gpt-6-luna"
+_LIVE_LLM_API_KEY = os.environ.get("NEST_LLM_API_KEY", "")
 
-for _key, _val in _TEST_LLM_DEFAULTS.items():
-    os.environ.setdefault(_key, _val)
+_Test = TypeVar("_Test", bound=Callable[..., object])
 
 
 def docling_available() -> bool:
@@ -51,33 +48,27 @@ skip_without_docling = pytest.mark.skipif(
 
 
 def llm_available() -> bool:
-    """Check if an LLM API key is configured in the environment."""
-    return bool(os.environ.get("NEST_LLM_API_KEY") or os.environ.get("NEST_API_KEY"))
+    """Check if the live LLM key was provided through NEST_LLM_API_KEY."""
+    return bool(_LIVE_LLM_API_KEY)
 
 
-skip_without_llm = pytest.mark.skipif(
-    not llm_available(),
-    reason="LLM API key not configured",
-)
+def skip_without_llm(test: _Test) -> _Test:
+    """Mark a test as a live LLM test and skip it when no live key is available."""
+    skip = pytest.mark.skipif(
+        not llm_available(),
+        reason="live_llm test skipped: NEST_LLM_API_KEY is not set",
+    )
+    return pytest.mark.live_llm(skip(test))
 
 
 def llm_env_vars() -> dict[str, str]:
-    """Return LLM env vars from current environment for subprocess."""
-    env: dict[str, str] = {}
-    for key in (
-        "NEST_LLM_API_KEY",
-        "NEST_LLM_ENDPOINT",
-        "NEST_LLM_MODEL",
-        "NEST_LLM_VISION_MODEL",
-        "NEST_API_KEY",
-        "NEST_BASE_URL",
-        "NEST_TEXT_MODEL",
-        "NEST_VISION_MODEL",
-    ):
-        val = os.environ.get(key)
-        if val:
-            env[key] = val
-    return env
+    """Return the explicit live provider configuration for one subprocess."""
+    return {
+        "NEST_LLM_API_KEY": _LIVE_LLM_API_KEY,
+        "NEST_LLM_ENDPOINT": _LIVE_LLM_ENDPOINT,
+        "NEST_LLM_MODEL": _LIVE_LLM_MODEL,
+        "NEST_LLM_VISION_MODEL": _LIVE_LLM_MODEL,
+    }
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -120,7 +111,7 @@ def run_cli(
         cwd: Working directory for the command.
         timeout: Timeout in seconds. Default 300s for Docling processing.
         env: Optional extra environment variables merged into the subprocess
-            environment. Falls back to os.environ defaults for LLM credentials.
+            environment. Values override the credential-free test process environment.
 
     Returns:
         CLIResult with exit code, stdout, and stderr.
@@ -128,6 +119,7 @@ def run_cli(
     repo_root = Path(__file__).resolve().parents[2]
     src_path = repo_root / "src"
 
+    # tests/conftest.py removes inherited LLM settings before each test.
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
@@ -175,19 +167,37 @@ def fresh_temp_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.fixture
-def initialized_project(fresh_temp_dir: Path) -> Path:
-    """Create an initialized Nest project.
+@pytest.fixture(scope="session")
+def pristine_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Initialize one credential-free project per worker session, never mutated.
 
-    Runs `nest init` in a fresh temp directory. Each test gets its own
-    initialized project for isolation. Init is fast (~5s) so this is
-    acceptable overhead for test reliability.
+    Tests receive copies through ``initialized_project``; nothing runs inside
+    this directory after the single ``nest init``. The scaffold holds no
+    absolute paths, so a copy is indistinguishable from a fresh init.
+    """
+    scaffold = tmp_path_factory.mktemp("pristine_project")
+    # Per-test isolation fixtures do not apply to session scope, so strip
+    # inherited LLM settings here.
+    with pytest.MonkeyPatch.context() as patch:
+        for name in list(os.environ):
+            if name.startswith(LLM_ENV_PREFIXES):
+                patch.delenv(name)
+        result = run_cli(["init"], cwd=scaffold)
+    assert result.exit_code == 0, f"Init failed: {result.stderr}"
+    return scaffold
+
+
+@pytest.fixture
+def initialized_project(pristine_project: Path, fresh_temp_dir: Path) -> Path:
+    """Return a private copy of a freshly initialized Nest project.
+
+    The copy lives in the test's own temp directory, so mutations (sources,
+    outputs, manifest) never reach the scaffold or another test.
 
     Returns:
         Path to the project directory (containing _nest_sources/, _nest_context/, etc.).
     """
-    result = run_cli(["init"], cwd=fresh_temp_dir)
-    assert result.exit_code == 0, f"Init failed: {result.stderr}"
+    shutil.copytree(pristine_project, fresh_temp_dir, dirs_exist_ok=True)
     return fresh_temp_dir
 
 

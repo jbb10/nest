@@ -1,86 +1,34 @@
-"""Tests for SyncService orchestration logic."""
+"""SyncService outcomes against a real project directory.
 
+Discovery, manifest, output, orphan, index and metadata services and the LLM
+enrichment and glossary services are real. Only the external boundaries are fake:
+document processors (Docling), the text LLM provider and the picture describer.
+Assertions are about persisted files, manifest entries, the index and the
+returned result, never about call sequences.
+"""
+
+import json
+import threading
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
+from docling_core.types.doc import DoclingDocument
 
+from nest.adapters.filesystem import FileSystemAdapter
+from nest.core.exceptions import ProcessingError
 from nest.core.models import (
     DiscoveredFile,
     DiscoveryResult,
-    DryRunResult,
-    Manifest,
-    OrphanCleanupResult,
+    LLMCompletionResult,
+    PictureDescriptionResult,
     ProcessingResult,
     SyncResult,
 )
-from nest.services.discovery_service import DiscoveryService
-from nest.services.index_service import IndexService
-from nest.services.manifest_service import ManifestService
-from nest.services.metadata_service import MetadataExtractorService
-from nest.services.orphan_service import OrphanService
-from nest.services.output_service import OutputMirrorService
-from nest.services.sync_service import SyncService
-
-
-@pytest.fixture
-def mock_deps():
-    """Create mock dependencies for SyncService."""
-    orphan_mock = Mock(spec=OrphanService)
-    orphan_mock.cleanup.return_value = OrphanCleanupResult(
-        orphans_detected=[],
-        orphans_removed=[],
-        skipped=False,
-    )
-    orphan_mock.count_user_curated_files.return_value = 0
-
-    metadata_mock = Mock(spec=MetadataExtractorService)
-    metadata_mock.load_previous_hints.return_value = {}
-    metadata_mock.extract_all.return_value = []
-    metadata_mock.write_hints.return_value = None
-
-    index_mock = Mock(spec=IndexService)
-    index_mock.read_index_content.return_value = ""
-    index_mock.generate_content.return_value = (
-        "<!-- nest:index-table-start -->\n"
-        "| File | Lines | Description |\n"
-        "|------|------:|-------------|\n"
-        "<!-- nest:index-table-end -->\n"
-    )
-
-    return {
-        "discovery": Mock(spec=DiscoveryService),
-        "output": Mock(spec=OutputMirrorService),
-        "manifest": Mock(spec=ManifestService),
-        "orphan": orphan_mock,
-        "index": index_mock,
-        "metadata": metadata_mock,
-        "project_root": Path("/app"),
-    }
-
-
-def _create_sync_service(deps: dict) -> SyncService:
-    """Helper to create SyncService from mock dependencies dict."""
-    return SyncService(
-        discovery=deps["discovery"],
-        output=deps["output"],
-        manifest=deps["manifest"],
-        orphan=deps["orphan"],
-        index=deps["index"],
-        metadata=deps["metadata"],
-        project_root=deps["project_root"],
-    )
-
-
-def _empty_discovery_result() -> DiscoveryResult:
-    """Return a DiscoveryResult with no files."""
-    return DiscoveryResult(new_files=[], modified_files=[], unchanged_files=[])
-
-
-def _empty_manifest() -> Manifest:
-    """Return an empty manifest."""
-    return Manifest(nest_version="1.0", project_name="TestProject", files={})
-
+from nest.services.llm_enrichment_service import ENRICHMENT_SYSTEM_PROMPT, LLMEnrichmentService
+from nest.services.llm_glossary_service import LLMGlossaryService
+from nest.services.sync_conversion import resolve_collisions
+from support.project_builder import ScriptedProcessor, build_sync_service
 
 # Legacy planning output directory name, split across literals so this file
 # carries no literal mention of the retired tooling: the repository must grep
@@ -88,2424 +36,759 @@ def _empty_manifest() -> Manifest:
 _LEGACY_PLANNING_OUTPUT_DIR = "_b" + "mad-output"
 
 
-class TestSyncDiscovery:
-    """Tests for discovery during sync."""
+# -- fakes at the external boundaries -------------------------------------------------
 
-    def test_discover_delegates_to_discovery_service(self, mock_deps):
-        """discover() method should call discovery service."""
-        service = _create_sync_service(mock_deps)
 
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
+class FakeTextLLM:
+    """Text provider with keyed replies; records every request by kind.
 
-        result = service.discover(force=True)
+    ``descriptions`` maps a context file path to its reply; ``glossary_rows`` maps a
+    substring of the document text to a glossary table reply. An absent key, or a
+    ``None`` value, is a failed call. ``raise_for`` makes one kind raise.
+    """
 
-        assert result == _empty_discovery_result()
-        mock_deps["discovery"].discover_changes.assert_called_once_with(
-            mock_deps["project_root"], force=True
-        )
+    model_name = "fake-text"
 
-    def test_sync_uses_provided_changes(self, mock_deps):
-        """Sync should use provided changes instead of calling discover."""
-        service = _create_sync_service(mock_deps)
-
-        # Pre-calculated changes
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=Path("/app/raw/a.pdf"), checksum="111", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/a.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/a.md"),
-        )
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        # Call sync with changes
-        service.sync(changes=changes)
-
-        # Discovery service should NOT be called
-        mock_deps["discovery"].discover_changes.assert_not_called()
-        # But processing should happen
-        mock_deps["output"].process_file.assert_called_once()
-
-    def test_sync_performs_discovery_if_changes_not_provided(self, mock_deps):
-        """Sync should perform discovery if changes arg is None."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync(changes=None)
-
-        mock_deps["discovery"].discover_changes.assert_called_once()
-
-
-class TestSyncIndexIntegration:
-    """Tests for index generation during sync."""
-
-    def test_sync_generates_index_with_metadata(self, mock_deps):
-        """Index should be generated using metadata extraction pipeline."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[DiscoveredFile(path=Path("/app/raw/a.pdf"), checksum="123", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/a.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/idx/a.md"),
-            error=None,
-        )
-
-        service.sync()
-
-        # Metadata extraction should be called
-        mock_deps["metadata"].extract_all.assert_called_once()
-        mock_deps["metadata"].write_hints.assert_called_once()
-        # Index should be generated and written
-        mock_deps["index"].generate_content.assert_called_once()
-        mock_deps["index"].write_index.assert_called_once()
-
-    def test_enrichment_needed_counts_empty_descriptions(self, mock_deps):
-        """enrichment_needed should count rows with empty descriptions in generated index."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        # Index with 2 files: one with description, one without
-        mock_deps["index"].generate_content.return_value = (
-            "<!-- nest:index-table-start -->\n"
-            "| File | Lines | Description |\n"
-            "|------|------:|-------------|\n"
-            "| doc.md | 10 | Has a description |\n"
-            "| empty.md | 5 |  |\n"
-            "<!-- nest:index-table-end -->\n"
-        )
-
-        result = service.sync()
-
-        assert result.enrichment_needed == 1
-
-    def test_glossary_skipped_during_dry_run(self, mock_deps):
-        """Glossary should NOT be processed during dry-run."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["orphan"].detect_orphans.return_value = []
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        result = service.sync(dry_run=True)
-
-        assert isinstance(result, DryRunResult)
-
-    def test_enrichment_needed_zero_when_all_described(self, mock_deps):
-        """enrichment_needed should be 0 when all files have descriptions."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        mock_deps["index"].generate_content.return_value = (
-            "<!-- nest:index-table-start -->\n"
-            "| File | Lines | Description |\n"
-            "|------|------:|-------------|\n"
-            "| doc.md | 10 | Has a description |\n"
-            "| other.md | 5 | Also described |\n"
-            "<!-- nest:index-table-end -->\n"
-        )
-
-        result = service.sync()
-
-        assert result.enrichment_needed == 0
-
-
-class TestSyncEmptyDiscovery:
-    """Tests for sync behavior with no files to process."""
-
-    def test_sync_with_no_new_or_modified_files(self, mock_deps):
-        """Sync should still commit manifest and update index when no files to process."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync()
-
-        # Commit should still be called
-        mock_deps["manifest"].commit.assert_called_once()
-        # Index should still be generated
-        mock_deps["index"].generate_content.assert_called_once()
-        mock_deps["index"].write_index.assert_called_once()
-
-
-class TestSyncFailureHandling:
-    """Tests for failure path handling in sync."""
-
-    def test_sync_records_failure_when_processing_fails(self, mock_deps):
-        """Failed processing should call record_failure with error message."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[DiscoveredFile(path=Path("/app/raw/bad.pdf"), checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/bad.pdf"),
-            status="failed",
-            output_path=None,
-            error="Password protected",
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync()
-
-        mock_deps["manifest"].record_failure.assert_called_once()
-        call_args = mock_deps["manifest"].record_failure.call_args
-        assert call_args[0][0] == Path("/app/raw/bad.pdf")
-        assert call_args[0][1] == "abc"
-        assert call_args[0][2] == "Password protected"
-
-    def test_sync_records_failure_when_error_is_none(self, mock_deps):
-        """Failed processing with None error should use 'Unknown error'."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[DiscoveredFile(path=Path("/app/raw/bad.pdf"), checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/bad.pdf"),
-            status="failed",
-            output_path=None,
-            error=None,  # No error message
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync()
-
-        call_args = mock_deps["manifest"].record_failure.call_args
-        assert call_args[0][2] == "Unknown error"
-
-    def test_sync_handles_exception_during_processing(self, mock_deps):
-        """Exception during process_file should record failure and continue."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/crash.pdf"), checksum="xyz", status="new"),
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="def", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        # First call raises, second succeeds
-        mock_deps["output"].process_file.side_effect = [
-            RuntimeError("Unexpected crash"),
-            ProcessingResult(
-                source_path=Path("/app/raw/ok.pdf"),
-                status="success",
-                output_path=Path("/app/processed_context/ok.md"),
-            ),
-        ]
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync()
-
-        # Both files should be processed (no early exit)
-        assert mock_deps["output"].process_file.call_count == 2
-        # First file should record failure
-        assert mock_deps["manifest"].record_failure.call_count == 1
-        failure_call = mock_deps["manifest"].record_failure.call_args
-        assert "Unexpected crash" in failure_call[0][2]
-        # Second file should record success
-        assert mock_deps["manifest"].record_success.call_count == 1
-
-
-class TestSyncOutputPathNone:
-    """Tests for defensive check when success status has None output_path."""
-
-    def test_sync_records_failure_when_success_but_output_path_none(self, mock_deps):
-        """Success status with None output_path should record failure."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/weird.pdf"), checksum="999", status="new")
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        # Malformed result: success but no output_path
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/weird.pdf"),
-            status="success",
-            output_path=None,  # Bug in processor
-            error=None,
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync()
-
-        mock_deps["manifest"].record_failure.assert_called_once()
-        call_args = mock_deps["manifest"].record_failure.call_args
-        assert "output_path missing" in call_args[0][2]
-        # record_success should NOT be called
-        mock_deps["manifest"].record_success.assert_not_called()
-
-
-class TestSyncManifestCommit:
-    """Tests for manifest commit behavior."""
-
-    def test_sync_commits_manifest_before_orphan_cleanup(self, mock_deps):
-        """Manifest commit, then orphan cleanup, then index generation."""
-        service = _create_sync_service(mock_deps)
-        call_order = []
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["orphan"].cleanup.side_effect = lambda no_clean: (
-            call_order.append("orphan"),
-            OrphanCleanupResult(),
-        )[1]
-        mock_deps["manifest"].commit.side_effect = lambda: call_order.append("commit")
-        mock_deps["manifest"].load_current_manifest.side_effect = lambda: (
-            call_order.append("load"),
-            _empty_manifest(),
-        )[1]
-        mock_deps["index"].write_index.side_effect = lambda *_: call_order.append("index")
-
-        service.sync()
-
-        assert call_order == ["commit", "orphan", "index"]
-
-
-class TestSyncOnErrorMode:
-    """Tests for on_error flag behavior (skip vs fail)."""
-
-    def test_skip_mode_continues_after_processing_failure(self, mock_deps):
-        """on_error=skip should continue processing remaining files after failure."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/fail.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="222", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        # First file fails, second succeeds
-        mock_deps["output"].process_file.side_effect = [
-            ProcessingResult(
-                source_path=Path("/app/raw/fail.pdf"),
-                status="failed",
-                output_path=None,
-                error="Corrupted file",
-            ),
-            ProcessingResult(
-                source_path=Path("/app/raw/ok.pdf"),
-                status="success",
-                output_path=Path("/app/processed_context/ok.md"),
-            ),
-        ]
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        # Default is on_error="skip"
-        service.sync(on_error="skip")
-
-        # Both files should be attempted
-        assert mock_deps["output"].process_file.call_count == 2
-        # Success should be recorded
-        mock_deps["manifest"].record_success.assert_called_once()
-        # Failure should be recorded
-        mock_deps["manifest"].record_failure.assert_called_once()
-
-    def test_fail_mode_aborts_on_first_failure(self, mock_deps):
-        """on_error=fail should raise immediately on first failure."""
-        from nest.core.exceptions import ProcessingError
-
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/fail.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="222", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/fail.pdf"),
-            status="failed",
-            output_path=None,
-            error="Corrupted file",
-        )
-
-        with pytest.raises(ProcessingError) as exc_info:
-            service.sync(on_error="fail")
-
-        # Should abort after first file
-        assert mock_deps["output"].process_file.call_count == 1
-        assert "fail.pdf" in str(exc_info.value)
-
-    def test_fail_mode_raises_on_exception(self, mock_deps):
-        """on_error=fail should abort with ProcessingError chained to the crash."""
-        from nest.core.exceptions import ProcessingError
-
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/crash.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="222", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.side_effect = RuntimeError("Unexpected crash")
-
-        with pytest.raises(ProcessingError, match="Unexpected crash") as exc_info:
-            service.sync(on_error="fail")
-
-        assert isinstance(exc_info.value.__cause__, RuntimeError)
-        assert mock_deps["output"].process_file.call_count == 1
-        mock_deps["manifest"].record_failure.assert_called_once()
-
-    def test_processor_skip_is_recorded_as_skipped(self, mock_deps):
-        """A processor reporting 'skipped' yields a skipped outcome, not a failure."""
-        service = _create_sync_service(mock_deps)
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[DiscoveredFile(path=Path("/app/raw/a.pdf"), checksum="1", status="new")],
-        )
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/a.pdf"), status="skipped", error="Empty document"
-        )
-
-        result = service.sync(on_error="fail")
-
-        mock_deps["manifest"].record_skipped.assert_called_once_with(
-            Path("/app/raw/a.pdf"), "1", "Empty document"
-        )
-        mock_deps["manifest"].record_failure.assert_not_called()
-        assert result.skipped_count == 1
-        assert result.failed_count == 0
-
-    def test_progress_advances_once_per_attempted_file(self, mock_deps):
-        """Progress advances for successes, failures, and crashes alike."""
-        service = _create_sync_service(mock_deps)
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="1", status="new"),
-                DiscoveredFile(path=Path("/app/raw/bad.pdf"), checksum="2", status="new"),
-                DiscoveredFile(path=Path("/app/raw/crash.pdf"), checksum="3", status="new"),
-            ],
-        )
-        mock_deps["output"].process_file.side_effect = [
-            ProcessingResult(
-                source_path=Path("/app/raw/ok.pdf"),
-                status="success",
-                output_path=Path("/app/_nest_context/ok.md"),
-            ),
-            ProcessingResult(source_path=Path("/app/raw/bad.pdf"), status="failed", error="x"),
-            RuntimeError("boom"),
-        ]
-        progressed: list[str] = []
-
-        service.sync(progress_callback=progressed.append)
-
-        assert progressed == ["ok.pdf", "bad.pdf", "crash.pdf"]
-
-    def test_skip_mode_is_default(self, mock_deps):
-        """Default on_error should be skip (continue after failures)."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/fail.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="222", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.side_effect = [
-            RuntimeError("First fails"),
-            ProcessingResult(
-                source_path=Path("/app/raw/ok.pdf"),
-                status="success",
-                output_path=Path("/app/processed_context/ok.md"),
-            ),
-        ]
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        # No on_error argument - should use default (skip)
-        service.sync()
-
-        # Both files should be attempted
-        assert mock_deps["output"].process_file.call_count == 2
-
-
-class TestSyncDryRunMode:
-    """Tests for dry-run flag behavior."""
-
-    def test_dry_run_returns_dry_run_result(self, mock_deps):
-        """dry_run=True should return DryRunResult instead of OrphanCleanupResult."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/new.pdf"), checksum="111", status="new"),
-            ],
-            modified_files=[
-                DiscoveredFile(path=Path("/app/raw/mod.pdf"), checksum="222", status="modified"),
-            ],
-            unchanged_files=[
-                DiscoveredFile(path=Path("/app/raw/same.pdf"), checksum="333", status="unchanged"),
-            ],
-        )
-
-        mock_deps["orphan"].detect_orphans.return_value = ["orphan1.md", "orphan2.md"]
-
-        result = service.sync(dry_run=True)
-
-        assert isinstance(result, DryRunResult)
-        assert result.new_count == 1
-        assert result.modified_count == 1
-        assert result.unchanged_count == 1
-        assert result.orphan_count == 2
-
-    def test_dry_run_does_not_process_files(self, mock_deps):
-        """dry_run=True should NOT call process_file."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/new.pdf"), checksum="111", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["orphan"].detect_orphans.return_value = []
-
-        service.sync(dry_run=True)
-
-        # No files should be processed
-        mock_deps["output"].process_file.assert_not_called()
-
-    def test_dry_run_does_not_modify_manifest(self, mock_deps):
-        """dry_run=True should NOT modify or commit manifest."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/new.pdf"), checksum="111", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["orphan"].detect_orphans.return_value = []
-
-        service.sync(dry_run=True)
-
-        # Manifest should not be modified
-        mock_deps["manifest"].record_success.assert_not_called()
-        mock_deps["manifest"].record_failure.assert_not_called()
-        mock_deps["manifest"].commit.assert_not_called()
-
-    def test_dry_run_does_not_remove_orphans(self, mock_deps):
-        """dry_run=True should detect orphans but NOT remove them."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["orphan"].detect_orphans.return_value = ["orphan.md"]
-
-        service.sync(dry_run=True)
-
-        # Orphan cleanup should not be called
-        mock_deps["orphan"].cleanup.assert_not_called()
-        # But detect_orphans should be called
-        mock_deps["orphan"].detect_orphans.assert_called_once()
-
-    def test_dry_run_does_not_update_index(self, mock_deps):
-        """dry_run=True should NOT generate the master index."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["orphan"].detect_orphans.return_value = []
-
-        service.sync(dry_run=True)
-
-        mock_deps["index"].generate_content.assert_not_called()
-        mock_deps["index"].write_index.assert_not_called()
-
-
-class TestSyncForceMode:
-    """Tests for force flag behavior."""
-
-    def test_force_mode_processes_all_files(self, mock_deps):
-        """force=True should process all files including unchanged."""
-        service = _create_sync_service(mock_deps)
-
-        # Force mode passes force=True to discovery, which returns files as modified
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[],
-            modified_files=[
-                DiscoveredFile(path=Path("/app/raw/same.pdf"), checksum="111", status="modified"),
-            ],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/same.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/same.md"),
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service.sync(force=True)
-
-        # Discovery should be called with force=True
-        mock_deps["discovery"].discover_changes.assert_called_once()
-        call_kwargs = mock_deps["discovery"].discover_changes.call_args
-        assert call_kwargs[1].get("force") is True
-
-        # File should be processed
-        mock_deps["output"].process_file.assert_called_once()
-
-    def test_force_mode_with_dry_run_shows_all_as_modified(self, mock_deps):
-        """force=True with dry_run=True should count all files as modified."""
-        service = _create_sync_service(mock_deps)
-
-        # Force discovery returns all as modified
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[],
-            modified_files=[
-                DiscoveredFile(path=Path("/app/raw/a.pdf"), checksum="111", status="modified"),
-                DiscoveredFile(path=Path("/app/raw/b.pdf"), checksum="222", status="modified"),
-            ],
-            unchanged_files=[],
-        )
-
-        mock_deps["orphan"].detect_orphans.return_value = []
-
-        result = service.sync(force=True, dry_run=True)
-
-        assert isinstance(result, DryRunResult)
-        assert result.modified_count == 2
-        assert result.unchanged_count == 0
-
-        # Discovery should be called with force=True
-        call_kwargs = mock_deps["discovery"].discover_changes.call_args
-        assert call_kwargs[1].get("force") is True
-
-
-class TestSyncProgressCallback:
-    """Tests for progress callback integration."""
-
-    def test_sync_calls_progress_callback_for_each_file(self, mock_deps):
-        """Progress callback should be called for each file processed."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/a.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/b.pdf"), checksum="222", status="new"),
-                DiscoveredFile(path=Path("/app/raw/c.pdf"), checksum="333", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/a.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/a.md"),
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        # Track progress calls
-        progress_calls: list[str] = []
-
-        def mock_progress(filename: str) -> None:
-            progress_calls.append(filename)
-
-        service.sync(progress_callback=mock_progress)
-
-        assert len(progress_calls) == 3
-        assert "a.pdf" in progress_calls
-        assert "b.pdf" in progress_calls
-        assert "c.pdf" in progress_calls
-
-    def test_sync_calls_progress_for_modified_files(self, mock_deps):
-        """Progress callback should be called for modified files too."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[],
-            modified_files=[
-                DiscoveredFile(path=Path("/app/raw/m.pdf"), checksum="mod", status="modified"),
-            ],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/m.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/m.md"),
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        progress_calls: list[str] = []
-        service.sync(progress_callback=lambda f: progress_calls.append(f))
-
-        assert progress_calls == ["m.pdf"]
-
-    def test_sync_does_not_call_progress_when_no_files(self, mock_deps):
-        """No progress callbacks when no files to process."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        progress_calls: list[str] = []
-        service.sync(progress_callback=lambda f: progress_calls.append(f))
-
-        assert progress_calls == []
-
-    def test_sync_works_without_progress_callback(self, mock_deps):
-        """Sync should work fine when progress_callback is None."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/x.pdf"), checksum="xxx", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/x.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/x.md"),
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        # No progress callback - should not crash
-        service.sync(progress_callback=None)
-
-        mock_deps["output"].process_file.assert_called_once()
-
-    def test_sync_calls_progress_even_on_failure(self, mock_deps):
-        """Progress should be reported even for failed files."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/fail.pdf"), checksum="fail", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/fail.pdf"),
-            status="failed",
-            output_path=None,
-            error="Password protected",
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        progress_calls: list[str] = []
-        service.sync(progress_callback=lambda f: progress_calls.append(f))
-
-        assert progress_calls == ["fail.pdf"]
-
-
-class TestSyncResultCounts:
-    """Tests for SyncResult count tracking."""
-
-    def test_sync_returns_sync_result_with_counts(self, mock_deps):
-        """Sync should return SyncResult with processed, skipped, failed counts."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/a.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/b.pdf"), checksum="222", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[
-                DiscoveredFile(path=Path("/app/raw/c.pdf"), checksum="333", status="unchanged"),
-            ],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/raw/a.pdf"),
-            status="success",
-            output_path=Path("/app/processed_context/a.md"),
-        )
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync()
-
-        assert isinstance(result, SyncResult)
-        assert result.processed_count == 2
-        assert result.skipped_count == 1
-        assert result.failed_count == 0
-
-    def test_sync_result_counts_failures(self, mock_deps):
-        """SyncResult should count failed files."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/ok.pdf"), checksum="111", status="new"),
-                DiscoveredFile(path=Path("/app/raw/bad.pdf"), checksum="222", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        # First succeeds, second fails
-        mock_deps["output"].process_file.side_effect = [
-            ProcessingResult(
-                source_path=Path("/app/raw/ok.pdf"),
-                status="success",
-                output_path=Path("/app/processed_context/ok.md"),
-            ),
-            ProcessingResult(
-                source_path=Path("/app/raw/bad.pdf"),
-                status="failed",
-                output_path=None,
-                error="Encrypted",
-            ),
-        ]
-
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync()
-
-        assert isinstance(result, SyncResult)
-        assert result.processed_count == 1
-        assert result.failed_count == 1
-        assert result.skipped_count == 0
-
-    def test_sync_result_includes_orphan_info(self, mock_deps):
-        """SyncResult should include orphan cleanup information."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        mock_deps["orphan"].cleanup.return_value = OrphanCleanupResult(
-            orphans_detected=["old1.md", "old2.md", "old3.md"],
-            orphans_removed=["old1.md", "old2.md"],
-            skipped=False,
-        )
-
-        result = service.sync()
-
-        assert isinstance(result, SyncResult)
-        assert result.orphans_detected == 3
-        assert result.orphans_removed == 2
-        assert result.skipped_orphan_cleanup is False
-
-    def test_sync_result_reflects_no_clean_flag(self, mock_deps):
-        """SyncResult should reflect when --no-clean was used."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        mock_deps["orphan"].cleanup.return_value = OrphanCleanupResult(
-            orphans_detected=["orphan.md"],
-            orphans_removed=[],
-            skipped=True,
-        )
-
-        result = service.sync(no_clean=True)
-
-        assert isinstance(result, SyncResult)
-        assert result.orphans_detected == 1
-        assert result.orphans_removed == 0
-        assert result.skipped_orphan_cleanup is True
-
-    def test_sync_result_counts_exception_as_failure(self, mock_deps):
-        """Exception during processing should count as failure in SyncResult."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=Path("/app/raw/crash.pdf"), checksum="xxx", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.side_effect = RuntimeError("Crash!")
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync()
-
-        assert isinstance(result, SyncResult)
-        assert result.failed_count == 1
-        assert result.processed_count == 0
-
-
-class TestSyncCollisionDetection:
-    """Tests for name collision detection (AC7)."""
-
-    def test_passthrough_wins_over_docling_collision(self, mock_deps):
-        """AC7: Passthrough file wins when output paths collide."""
-        mock_deps["project_root"] = Path("/app")
-        service = _create_sync_service(mock_deps)
-
-        # report.md (passthrough) and report.pdf (Docling → report.md) collide
-        changes = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(
-                    path=Path("/app/_nest_sources/report.pdf"),
-                    checksum="aaa",
-                    status="new",
-                ),
-                DiscoveredFile(
-                    path=Path("/app/_nest_sources/report.md"),
-                    checksum="bbb",
-                    status="new",
-                ),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/_nest_sources/report.md"),
-            status="success",
-            output_path=Path("/app/_nest_context/report.md"),
-        )
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync(changes=changes)
-
-        assert isinstance(result, SyncResult)
-        # Only 1 file should be processed (the passthrough .md)
-        assert result.processed_count == 1
-        # The .pdf should have been skipped (manifest.record_skipped called)
-        mock_deps["manifest"].record_skipped.assert_called_once()
-
-    def test_image_follows_the_same_collision_rules_as_documents(self, mock_deps):
-        """An image file loses to a passthrough file and the later image wins between images."""
-        from nest.services.sync_conversion import resolve_collisions
-
-        sources = Path("/app/_nest_sources")
-        arch_png = DiscoveredFile(path=sources / "arch.png", checksum="a", status="new")
-        arch_md = DiscoveredFile(path=sources / "arch.md", checksum="b", status="new")
-        flow_png = DiscoveredFile(path=sources / "flow.png", checksum="c", status="new")
-        flow_jpg = DiscoveredFile(path=sources / "flow.jpg", checksum="d", status="new")
-
-        kept, skipped = resolve_collisions([arch_png, arch_md, flow_png, flow_jpg], sources)
-
-        assert [f.path.name for f in kept] == ["arch.md", "flow.jpg"]
-        assert [f.path.name for f in skipped] == ["arch.png", "flow.png"]
-        assert "arch.md" in (arch_png.collision_reason or "")
-        assert "flow.jpg" in (flow_png.collision_reason or "")
-
-    def test_no_collision_when_output_paths_differ(self, mock_deps):
-        """No collision when files produce different output paths."""
-        mock_deps["project_root"] = Path("/app")
-        service = _create_sync_service(mock_deps)
-
-        changes = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(
-                    path=Path("/app/_nest_sources/report.pdf"),
-                    checksum="aaa",
-                    status="new",
-                ),
-                DiscoveredFile(
-                    path=Path("/app/_nest_sources/notes.txt"),
-                    checksum="bbb",
-                    status="new",
-                ),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/_nest_sources/report.pdf"),
-            status="success",
-            output_path=Path("/app/_nest_context/report.md"),
-        )
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync(changes=changes)
-
-        assert isinstance(result, SyncResult)
-        # Both files should be processed
-        assert result.processed_count == 2
-        mock_deps["manifest"].record_skipped.assert_not_called()
-
-    def test_same_type_collision_tracks_skipped_file(self, mock_deps):
-        """AC4: Same-type collision (e.g., .docx + .pdf → same .md) tracks displaced file."""
-        mock_deps["project_root"] = Path("/app")
-        service = _create_sync_service(mock_deps)
-
-        # report.docx and report.pdf both produce report.md — same-type collision
-        changes = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(
-                    path=Path("/app/_nest_sources/report.docx"),
-                    checksum="aaa",
-                    status="new",
-                ),
-                DiscoveredFile(
-                    path=Path("/app/_nest_sources/report.pdf"),
-                    checksum="bbb",
-                    status="new",
-                ),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=Path("/app/_nest_sources/report.pdf"),
-            status="success",
-            output_path=Path("/app/_nest_context/report.md"),
-        )
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync(changes=changes)
-
-        assert isinstance(result, SyncResult)
-        # Only 1 file should be processed (last one wins)
-        assert result.processed_count == 1
-        # Collision adds to skipped count
-        assert result.skipped_count == 1
-        # The displaced file should be recorded as skipped in manifest
-        mock_deps["manifest"].record_skipped.assert_called_once()
-        skipped_call = mock_deps["manifest"].record_skipped.call_args
-        # Verify the reason contains collision info
-        assert "collision" in skipped_call[1].get("reason", skipped_call[0][-1]).lower()
-
-
-class TestSyncLLMEnrichment:
-    """Tests for LLM enrichment integration in SyncService."""
-
-    def test_sync_with_llm_enrichment_merges_descriptions(self, mock_deps):
-        """LLM descriptions should be merged into old_descriptions before index generation."""
-        from nest.core.models import FileMetadata, LLMEnrichmentResult
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"doc.md": "LLM generated description"},
-            prompt_tokens=50,
-            completion_tokens=5,
-            files_enriched=1,
-            files_skipped=0,
-            files_failed=0,
-        )
-
-        # Metadata returns a file so LLM enrichment has something to process
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-        )
-
-        service.sync()
-
-        # LLM enrichment should have been called
-        llm_mock.enrich.assert_called_once()
-        # Index generation should have been called with merged descriptions
-        mock_deps["index"].generate_content.assert_called_once()
-        call_args = mock_deps["index"].generate_content.call_args
-        passed_old_descriptions = call_args[0][1]
-        passed_old_hints = call_args[0][2]
-        # LLM description must be in old_descriptions
-        assert "doc.md" in passed_old_descriptions
-        assert passed_old_descriptions["doc.md"] == "LLM generated description"
-        # old_hints must be updated so generate_content reads the description
-        assert passed_old_hints.get("doc.md") == "new_hash"
-
-    def test_sync_without_llm_generates_unenriched_index(self, mock_deps):
-        """llm_enrichment=None → same behavior as before, no LLM calls."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync()
-
-        assert isinstance(result, SyncResult)
-        assert result.llm_prompt_tokens == 0
-        assert result.llm_completion_tokens == 0
-        assert result.llm_files_enriched == 0
-
-    def test_sync_returns_llm_token_counts(self, mock_deps):
-        """Token counts should propagate from LLM enrichment to SyncResult."""
-        from nest.core.models import LLMEnrichmentResult
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"a.md": "Desc A", "b.md": "Desc B"},
-            prompt_tokens=200,
-            completion_tokens=30,
-            files_enriched=2,
-            files_skipped=0,
-            files_failed=0,
-        )
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-        )
-
-        result = service.sync()
-
-        assert result.llm_prompt_tokens == 200
-        assert result.llm_completion_tokens == 30
-        assert result.llm_files_enriched == 2
-
-
-class TestSyncLLMGlossary:
-    """Tests for LLM glossary integration in SyncService."""
-
-    def test_sync_with_llm_glossary_generates_terms(self, mock_deps):
-        """LLM glossary called when changed context files exist."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=3,
-            terms_skipped_existing=0,
-            terms_failed=0,
-            prompt_tokens=300,
-            completion_tokens=40,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        llm_glossary_mock.generate.assert_called_once()
-        assert result.llm_glossary_terms_added == 3
-        assert result.llm_glossary_prompt_tokens == 300
-        assert result.llm_glossary_completion_tokens == 40
-
-    def test_sync_without_llm_glossary_skips_generation(self, mock_deps):
-        """llm_glossary=None -> same behavior as before."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        result = service.sync()
-
-        assert isinstance(result, SyncResult)
-        assert result.llm_glossary_terms_added == 0
-        assert result.llm_glossary_prompt_tokens == 0
-        assert result.llm_glossary_completion_tokens == 0
-
-    def test_sync_returns_llm_glossary_token_counts(self, mock_deps):
-        """Token counts should propagate from LLM glossary to SyncResult."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=2,
-            prompt_tokens=150,
-            completion_tokens=25,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        assert result.llm_glossary_prompt_tokens == 150
-        assert result.llm_glossary_completion_tokens == 25
-        assert result.llm_glossary_terms_added == 2
-
-    def test_sync_skips_llm_glossary_when_no_terms(self, mock_deps):
-        """No changed files -> glossary service not called."""
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-
-        # Default mock_deps returns no metadata (no changed files)
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        llm_glossary_mock.generate.assert_not_called()
-        assert result.llm_glossary_terms_added == 0
-
-    def test_sync_backfills_glossary_when_missing_and_files_unchanged(
-        self, tmp_path: Path, mock_deps
-    ):
-        """Missing glossary.md should trigger glossary generation for existing files."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(terms_added=2)
-
-        file_meta = FileMetadata(path="doc.md", content_hash="same_hash", lines=10)
-        mock_deps["project_root"] = tmp_path
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["metadata"].load_previous_hints.return_value = {"doc.md": "same_hash"}
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        mock_deps["manifest"].load_current_manifest.return_value = _empty_manifest()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        llm_glossary_mock.generate.assert_called_once()
-        changed_files = llm_glossary_mock.generate.call_args.args[0]
-        assert changed_files == [tmp_path / "_nest_context" / "doc.md"]
-        # Glossary path should be in .nest/ not _nest_context/
-        glossary_path_arg = llm_glossary_mock.generate.call_args.args[2]
-        assert glossary_path_arg == tmp_path / ".nest" / "glossary.md"
-        assert result.llm_glossary_terms_added == 2
-
-    def test_sync_passes_project_context_to_glossary(self, mock_deps, tmp_path):
-        """Glossary call includes optional project context when available."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(terms_added=1)
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        (tmp_path / "docs").mkdir()
-        (tmp_path / "docs" / "project-context.md").write_text("Project context text\n")
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=tmp_path,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        service.sync()
-
-        args = llm_glossary_mock.generate.call_args.args
-        assert args[3] == "Project context text"
-
-    def test_sync_ignores_legacy_planning_output_project_context(self, mock_deps, tmp_path):
-        """Project context comes from docs/, never from a legacy planning output directory."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(terms_added=1)
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        legacy_dir = tmp_path / _LEGACY_PLANNING_OUTPUT_DIR
-        legacy_dir.mkdir()
-        (legacy_dir / "project-context.md").write_text("Legacy planning context\n")
-        (tmp_path / "docs").mkdir()
-        (tmp_path / "docs" / "project-context.md").write_text("Current project context\n")
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=tmp_path,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        service.sync()
-
-        args = llm_glossary_mock.generate.call_args.args
-        assert args[3] == "Current project context"
-
-    def test_sync_passes_no_project_context_when_only_legacy_planning_output_exists(
-        self, mock_deps, tmp_path
-    ):
-        """A project keeping context only in the legacy planning output directory gets none."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(terms_added=1)
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-        legacy_dir = tmp_path / _LEGACY_PLANNING_OUTPUT_DIR
-        legacy_dir.mkdir()
-        (legacy_dir / "project-context.md").write_text("Legacy planning context\n")
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=tmp_path,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        service.sync()
-
-        args = llm_glossary_mock.generate.call_args.args
-        assert args[3] is None
-
-
-class TestSyncParallelLLM:
-    """Tests for parallel LLM execution in SyncService (Story 6.4)."""
-
-    def test_sync_runs_llm_tasks_in_parallel_when_both_have_work(self, mock_deps):
-        """Both enrichment and glossary execute and results merge correctly."""
-        from nest.core.models import (
-            FileMetadata,
-            LLMEnrichmentResult,
-            LLMGlossaryResult,
-        )
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"doc.md": "LLM desc"},
-            prompt_tokens=100,
-            completion_tokens=20,
-            files_enriched=1,
-        )
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=2,
-            prompt_tokens=200,
-            completion_tokens=30,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-
-        file_meta = FileMetadata(path="doc.md", content_hash="h1", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        llm_mock.enrich.assert_called_once()
-        llm_glossary_mock.generate.assert_called_once()
-        assert result.llm_files_enriched == 1
-        assert result.llm_glossary_terms_added == 2
-        assert result.llm_prompt_tokens == 100
-        assert result.llm_completion_tokens == 20
-        assert result.llm_glossary_prompt_tokens == 200
-        assert result.llm_glossary_completion_tokens == 30
-
-    def test_sync_runs_only_enrichment_when_no_glossary_terms(self, mock_deps):
-        """No changed files → no glossary thread spawned."""
-        from nest.core.models import LLMEnrichmentResult
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"x.md": "desc"},
-            prompt_tokens=50,
-            completion_tokens=10,
-            files_enriched=1,
-        )
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-
-        # Default: no metadata (no changed files)
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        llm_mock.enrich.assert_called_once()
-        llm_glossary_mock.generate.assert_not_called()
-        assert result.llm_files_enriched == 1
-        assert result.llm_glossary_terms_added == 0
-
-    def test_sync_runs_only_glossary_when_no_enrichment_service(self, mock_deps):
-        """Enrichment is None, changed files exist."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=3,
-            prompt_tokens=150,
-            completion_tokens=25,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=None,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        llm_glossary_mock.generate.assert_called_once()
-        assert result.llm_glossary_terms_added == 3
-        assert result.llm_files_enriched == 0
-
-    def test_sync_skips_llm_entirely_when_both_none(self, mock_deps):
-        """Both services None → no executor created."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        result = service.sync()
-
-        assert result.llm_files_enriched == 0
-        assert result.llm_glossary_terms_added == 0
-        assert result.llm_prompt_tokens == 0
-        assert result.llm_glossary_prompt_tokens == 0
-
-    def test_sync_sequential_enrichment_failure_degrades_gracefully(self, mock_deps):
-        """Enrichment-only path raises → sync completes with zero LLM results."""
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.side_effect = RuntimeError("Sequential enrichment crash")
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=None,
-        )
-
-        result = service.sync()
-
-        assert result.llm_files_enriched == 0
-        assert result.llm_prompt_tokens == 0
-
-    def test_sync_sequential_glossary_failure_degrades_gracefully(self, mock_deps):
-        """Glossary-only path raises → sync completes with zero glossary results."""
-        from nest.core.models import FileMetadata
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.side_effect = RuntimeError("Sequential glossary crash")
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=None,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        assert result.llm_glossary_terms_added == 0
-        assert result.llm_glossary_prompt_tokens == 0
-
-    def test_sync_enrichment_failure_doesnt_block_glossary(self, mock_deps):
-        """Enrichment raises exception → glossary still succeeds."""
-        from nest.core.models import FileMetadata, LLMGlossaryResult
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.side_effect = RuntimeError("Enrichment network timeout")
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=2,
-            prompt_tokens=100,
-            completion_tokens=15,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        assert result.llm_files_enriched == 0
-        assert result.llm_prompt_tokens == 0
-        assert result.llm_glossary_terms_added == 2
-        assert result.llm_glossary_prompt_tokens == 100
-
-    def test_sync_glossary_failure_doesnt_block_enrichment(self, mock_deps):
-        """Glossary raises exception → enrichment still succeeds."""
-        from nest.core.models import FileMetadata, LLMEnrichmentResult
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"f.md": "desc"},
-            prompt_tokens=80,
-            completion_tokens=12,
-            files_enriched=1,
-        )
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.side_effect = RuntimeError("Glossary API rate limit exceeded")
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        assert result.llm_files_enriched == 1
-        assert result.llm_prompt_tokens == 80
-        assert result.llm_glossary_terms_added == 0
-        assert result.llm_glossary_prompt_tokens == 0
-
-    def test_sync_both_llm_tasks_fail_gracefully(self, mock_deps):
-        """Both fail → sync completes, zero LLM results."""
-        from nest.core.models import FileMetadata
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.side_effect = RuntimeError("Enrichment crash")
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.side_effect = RuntimeError("Glossary crash")
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        assert result.llm_files_enriched == 0
-        assert result.llm_prompt_tokens == 0
-        assert result.llm_glossary_terms_added == 0
-        assert result.llm_glossary_prompt_tokens == 0
-
-    def test_sync_aggregates_tokens_from_both_llm_tasks(self, mock_deps):
-        """Token counts from both tasks sum correctly in SyncResult."""
-        from nest.core.models import (
-            FileMetadata,
-            LLMEnrichmentResult,
-            LLMGlossaryResult,
-        )
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"a.md": "A"},
-            prompt_tokens=500,
-            completion_tokens=100,
-            files_enriched=1,
-        )
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=2,
-            prompt_tokens=300,
-            completion_tokens=50,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        result = service.sync()
-
-        # Enrichment tokens
-        assert result.llm_prompt_tokens == 500
-        assert result.llm_completion_tokens == 100
-        # Glossary tokens
-        assert result.llm_glossary_prompt_tokens == 300
-        assert result.llm_glossary_completion_tokens == 50
-        # Total (aggregation tests at display layer)
-        total = (
-            result.llm_prompt_tokens
-            + result.llm_glossary_prompt_tokens
-            + result.llm_completion_tokens
-            + result.llm_glossary_completion_tokens
-        )
-        assert total == 950
-
-    def test_sync_parallel_results_applied_to_descriptions(self, mock_deps):
-        """Enrichment descriptions merged into old_descriptions after parallel run."""
-        from nest.core.models import (
-            FileMetadata,
-            LLMEnrichmentResult,
-            LLMGlossaryResult,
-        )
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"doc.md": "Parallel LLM desc"},
-            prompt_tokens=10,
-            completion_tokens=5,
-            files_enriched=1,
-        )
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=1,
-            prompt_tokens=10,
-            completion_tokens=5,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-
-        file_meta = FileMetadata(path="doc.md", content_hash="hx", lines=5)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        service.sync()
-
-        # Verify index was generated with LLM descriptions
-        call_args = mock_deps["index"].generate_content.call_args
-        passed_descriptions = call_args[0][1]
-        assert passed_descriptions.get("doc.md") == "Parallel LLM desc"
-
-    def test_sync_calls_llm_progress_callback_on_start(self, mock_deps):
-        """Callback receives 'start' when the LLM phase begins."""
-        from nest.core.models import LLMEnrichmentResult
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={},
-            prompt_tokens=0,
-            completion_tokens=0,
-            files_enriched=0,
-        )
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-        )
-
-        callback_calls: list[str] = []
-        service.sync(llm_progress_callback=lambda msg: callback_calls.append(msg))
-
-        assert "start" in callback_calls
-
-    def test_sync_calls_llm_progress_callback_with_summary(self, mock_deps):
-        """Callback receives summary like '4 descriptions, 3 glossary terms'."""
-        from nest.core.models import (
-            FileMetadata,
-            LLMEnrichmentResult,
-            LLMGlossaryResult,
-        )
-        from nest.services.llm_enrichment_service import LLMEnrichmentService
-        from nest.services.llm_glossary_service import LLMGlossaryService
-
-        llm_mock = Mock(spec=LLMEnrichmentService)
-        llm_mock.enrich.return_value = LLMEnrichmentResult(
-            descriptions={"a.md": "d1", "b.md": "d2", "c.md": "d3", "d.md": "d4"},
-            prompt_tokens=100,
-            completion_tokens=20,
-            files_enriched=4,
-        )
-
-        llm_glossary_mock = Mock(spec=LLMGlossaryService)
-        llm_glossary_mock.generate.return_value = LLMGlossaryResult(
-            terms_added=3,
-            prompt_tokens=50,
-            completion_tokens=10,
-        )
-
-        file_meta = FileMetadata(path="doc.md", content_hash="new_hash", lines=10)
-        mock_deps["metadata"].extract_all.return_value = [file_meta]
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=mock_deps["project_root"],
-            llm_enrichment=llm_mock,
-            llm_glossary=llm_glossary_mock,
-        )
-
-        callback_calls: list[str] = []
-        service.sync(llm_progress_callback=lambda msg: callback_calls.append(msg))
-
-        assert "start" in callback_calls
-        assert "4 descriptions, 3 glossary terms" in callback_calls
-
-    def test_sync_no_ai_progress_callback_when_no_llm_work(self, mock_deps):
-        """Callback not called when no LLM tasks."""
-        service = _create_sync_service(mock_deps)
-
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
-
-        callback_calls: list[str] = []
-        service.sync(llm_progress_callback=lambda msg: callback_calls.append(msg))
-
-        assert callback_calls == []
-
-
-class TestSyncVisionPipeline:
-    """Tests for vision pipeline integration in SyncService (Story 7.4)."""
-
-    def _make_pds_result(
+    def __init__(
         self,
-        images_described: int = 2,
-        images_mermaid: int = 0,
-        images_skipped: int = 0,
-        prompt_tokens: int = 100,
-        completion_tokens: int = 50,
-    ):
-        """Build a PictureDescriptionResult with given values."""
-        from nest.core.models import PictureDescriptionResult
+        descriptions: dict[str, str | None] | None = None,
+        glossary_rows: dict[str, str] | None = None,
+        raise_for: str | None = None,
+        rendezvous: threading.Barrier | None = None,
+    ) -> None:
+        self.descriptions = descriptions or {}
+        self.glossary_rows = glossary_rows or {}
+        self.raise_for = raise_for
+        self.rendezvous = rendezvous
+        self.enrichment_files: list[str] = []
+        self.glossary_prompts: list[str] = []
+        self._lock = threading.Lock()
 
-        return PictureDescriptionResult(
-            images_described=images_described,
-            images_mermaid=images_mermaid,
-            images_skipped=images_skipped,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-        )
+    @property
+    def call_count(self) -> int:
+        return len(self.enrichment_files) + len(self.glossary_prompts)
 
-    def _make_conv_result(self):
-        """Build a minimal mock ConversionResult with an exportable document."""
-        conv = Mock()
-        conv.document.export_to_markdown.return_value = "# Converted\n\nSome text\n"
-        return conv
+    def complete(self, system_prompt: str, user_prompt: str) -> LLMCompletionResult | None:
+        kind = "enrichment" if system_prompt == ENRICHMENT_SYSTEM_PROMPT else "glossary"
+        if self.rendezvous is not None:
+            self.rendezvous.wait(timeout=10)
+        with self._lock:
+            if kind == "enrichment":
+                self.enrichment_files.append(user_prompt.splitlines()[0].removeprefix("File: "))
+            else:
+                self.glossary_prompts.append(system_prompt)
+        if self.raise_for == kind:
+            raise RuntimeError(f"{kind} provider exploded")
+        if kind == "enrichment":
+            reply = self.descriptions.get(self.enrichment_files[-1])
+            return (
+                None
+                if reply is None
+                else LLMCompletionResult(text=reply, prompt_tokens=10, completion_tokens=2)
+            )
+        for needle, rows in self.glossary_rows.items():
+            if needle in user_prompt:
+                return LLMCompletionResult(text=rows, prompt_tokens=20, completion_tokens=5)
+        return None
 
-    def test_vision_pipeline_triggered_for_docling_file(self, mock_deps, tmp_path):
-        """When PDS and vision processor set, docling file goes through vision path."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.services.picture_description_service import PictureDescriptionService
 
-        pds_mock = Mock(spec=PictureDescriptionService)
-        pds_mock.describe.return_value = self._make_pds_result(
-            images_described=3, images_mermaid=1, prompt_tokens=200, completion_tokens=80
-        )
+def _conversion(source: Path, *, picture: bool = False) -> SimpleNamespace:
+    """A real DoclingDocument, as Docling would return it, tagged with its source name."""
+    document = DoclingDocument(name=source.stem)
+    document.add_text(label="text", text=f"Converted {source.name}")
+    if picture:
+        document.add_picture()
+    return SimpleNamespace(document=document, source=source.name)
 
-        conv_result = self._make_conv_result()
-        vision_processor_mock = Mock(spec=DoclingProcessor)
-        vision_processor_mock.convert.return_value = conv_result
 
-        # Set up paths: source must be under _nest_sources
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        source_file = raw_inbox / "report.pdf"
-        source_file.touch()
+class FakeDoclingProcessor:
+    """Stands in for the Docling processor used by the vision and image paths."""
 
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].compute_docling_output_path.return_value = output_dir / "report.md"
+    def __init__(
+        self, fail: dict[str, str] | None = None, picture_in: tuple[str, ...] = ()
+    ) -> None:
+        self.fail = fail or {}
+        self.picture_in = picture_in
+        self.converted: list[str] = []
 
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=source_file, checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
+    def convert(self, source: Path) -> SimpleNamespace:
+        self.converted.append(source.name)
+        if source.name in self.fail:
+            raise RuntimeError(self.fail[source.name])
+        return _conversion(source, picture=source.name in self.picture_in)
 
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
 
-        result = service.sync(changes=changes)
+class FakePictureDescriber:
+    """Per-document description results; an Exception value is raised."""
 
-        # Vision processor should have been called
-        vision_processor_mock.convert.assert_called_once_with(source_file)
-        # PDS describe should have been called
-        pds_mock.describe.assert_called_once_with(conv_result)
-        # Vision stats should propagate to SyncResult
-        assert result.images_described == 3
-        assert result.images_mermaid == 1
-        assert result.vision_prompt_tokens == 200
-        assert result.vision_completion_tokens == 80
-        # Standard process_file should NOT be called for this file
-        mock_deps["output"].process_file.assert_not_called()
+    def __init__(self, results: dict[str, PictureDescriptionResult | Exception]) -> None:
+        self.results = results
+        self.described: list[str] = []
 
-    def test_no_vision_uses_standard_path(self, mock_deps, tmp_path):
-        """Without vision services, docling files use the standard output.process_file() path."""
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        source_file = raw_inbox / "report.pdf"
-        source_file.touch()
+    def describe(self, conversion: SimpleNamespace) -> PictureDescriptionResult:
+        self.described.append(conversion.source)
+        result = self.results[conversion.source]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=source_file,
-            status="success",
-            output_path=output_dir / "report.md",
-        )
 
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=source_file, checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
+class ResultProcessor:
+    """Processor returning a prepared result (or raising) per source name."""
 
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=None,
-            vision_docling_processor=None,
-        )
+    def __init__(self, outcomes: dict[str, ProcessingResult | Exception]) -> None:
+        self.outcomes = outcomes
+        self.attempted: list[str] = []
 
-        result = service.sync(changes=changes)
+    def process(self, source: Path, output: Path) -> ProcessingResult:
+        self.attempted.append(source.name)
+        outcome = self.outcomes[source.name]
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome.status == "success" and outcome.output_path is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text("converted")
+            return outcome.model_copy(update={"output_path": output})
+        return outcome.model_copy(update={"source_path": source})
 
-        mock_deps["output"].process_file.assert_called_once()
-        assert result.images_described == 0
-        assert result.vision_prompt_tokens == 0
 
-    def test_image_needing_llm_without_vision_is_a_failed_document(self, mock_deps, tmp_path):
-        """A standalone image holding a describable picture fails and is retried next sync."""
-        from unittest.mock import MagicMock
+# -- project helpers ------------------------------------------------------------------
 
-        from docling_core.types.doc.items.picture.picture import PictureItem
 
-        from nest.adapters.docling_processor import DoclingProcessor
+def _project(tmp_path: Path, sources: dict[str, str]) -> Path:
+    for name, content in sources.items():
+        path = tmp_path / "_nest_sources" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return tmp_path
 
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        (project_root / "_nest_context").mkdir(parents=True)
-        source_file = raw_inbox / "flow.png"
-        source_file.touch()
 
-        picture = MagicMock()
-        picture.__class__ = PictureItem
-        picture.meta.classification = None
-        conversion = MagicMock()
-        conversion.document.iterate_items.return_value = [(picture, 1)]
-        image_processor = Mock(spec=DoclingProcessor)
-        image_processor.convert.return_value = conversion
+def _llm_services(text: FakeTextLLM) -> dict[str, object]:
+    return {
+        "llm_enrichment": LLMEnrichmentService(text),
+        "llm_glossary": LLMGlossaryService(text, FileSystemAdapter()),
+    }
 
-        mock_deps["project_root"] = project_root
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=source_file, checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=None,
-            vision_docling_processor=None,
-            image_docling_processor=image_processor,
-        )
 
-        result = service.sync(changes=changes)
+def _sync(project: Path, processor=None, **options) -> SyncResult:
+    collaborators = options.pop("collaborators", {})
+    service = build_sync_service(project, processor or ScriptedProcessor(), **collaborators)
+    result = service.sync(**options)
+    assert isinstance(result, SyncResult)
+    return result
 
-        assert result.failed_count == 1
-        assert result.processed_count == 0
-        assert result.needs_llm_files == [str(source_file)]
-        assert result.failure_reasons == {str(source_file): "requires LLM image description"}
-        mock_deps["manifest"].record_failure.assert_called_once()
-        mock_deps["output"].process_file.assert_not_called()
-        mock_deps["output"].compute_docling_output_path.assert_not_called()
 
-    def test_passthrough_files_unaffected_by_vision(self, mock_deps, tmp_path):
-        """Passthrough files always go through output.process_file() even when vision active."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.services.picture_description_service import PictureDescriptionService
+def _manifest(project: Path) -> dict[str, dict]:
+    return json.loads((project / ".nest" / "manifest.json").read_text())["files"]
 
-        pds_mock = Mock(spec=PictureDescriptionService)
-        vision_processor_mock = Mock(spec=DoclingProcessor)
 
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        source_file = raw_inbox / "notes.md"
-        source_file.touch()
+def _index_text(project: Path) -> str:
+    return (project / ".nest" / "00_MASTER_INDEX.md").read_text()
 
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].process_file.return_value = ProcessingResult(
-            source_path=source_file,
-            status="success",
-            output_path=output_dir / "notes.md",
-        )
 
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=source_file, checksum="bbb", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
+def _ctx(project: Path, name: str) -> Path:
+    return project / "_nest_context" / name
 
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
 
-        result = service.sync(changes=changes)
+# -- discovery -----------------------------------------------------------------------
 
-        # Passthrough file should go through process_file (not vision path)
-        mock_deps["output"].process_file.assert_called_once_with(source_file, raw_inbox, output_dir)
-        # Vision processor and PDS should NOT be called for passthrough files
-        vision_processor_mock.convert.assert_not_called()
-        pds_mock.describe.assert_not_called()
-        assert result.processed_count == 1
 
-    def test_vision_token_aggregation_across_multiple_files(self, mock_deps, tmp_path):
-        """Tokens and counts are summed across all vision-described files."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.services.picture_description_service import PictureDescriptionService
+def test_supplied_discovery_result_is_used_instead_of_rediscovering(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"a.pdf": "a", "b.pdf": "b"})
+    processor = ScriptedProcessor()
+    service = build_sync_service(project, processor)
+    only_a = DiscoveryResult(
+        new_files=[
+            DiscoveredFile(path=project / "_nest_sources" / "a.pdf", checksum="1", status="new")
+        ]
+    )
 
-        pds_mock = Mock(spec=PictureDescriptionService)
-        pds_mock.describe.side_effect = [
-            self._make_pds_result(
-                images_described=3,
-                images_mermaid=1,
-                images_skipped=1,
-                prompt_tokens=150,
-                completion_tokens=60,
+    service.sync(changes=only_a)
+
+    assert processor.attempted == ["a.pdf"]
+    assert set(_manifest(project)) == {"a.pdf"}
+
+
+def test_discover_classifies_and_force_marks_unchanged_files_as_modified(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"a.pdf": "a"})
+    service = build_sync_service(project, ScriptedProcessor())
+    assert [f.path.name for f in service.discover().new_files] == ["a.pdf"]
+    service.sync()
+
+    plain = service.discover()
+    forced = service.discover(force=True)
+
+    assert (len(plain.new_files), len(plain.modified_files), len(plain.unchanged_files)) == (
+        0,
+        0,
+        1,
+    )
+    assert [f.path.name for f in forced.modified_files] == ["a.pdf"]
+
+
+# -- per-document outcomes -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        (ProcessingResult(source_path=Path("x"), status="failed", error="Corrupted"), "Corrupted"),
+        (ProcessingResult(source_path=Path("x"), status="failed"), "Unknown error"),
+        (
+            ProcessingResult(source_path=Path("x"), status="success"),
+            "Internal error: output_path missing",
+        ),
+        (RuntimeError("Docling crashed"), "Docling crashed"),
+    ],
+    ids=["reason-given", "no-reason", "success-without-output", "raised"],
+)
+def test_a_document_that_did_not_complete_is_a_persisted_failure_with_a_reason(
+    tmp_path: Path, outcome: ProcessingResult | Exception, reason: str
+) -> None:
+    project = _project(tmp_path, {"bad.pdf": "x", "good.pdf": "y"})
+    processor = ResultProcessor(
+        {
+            "bad.pdf": outcome,
+            "good.pdf": ProcessingResult(
+                source_path=Path("x"), status="success", output_path=Path("x")
             ),
-            self._make_pds_result(
-                images_described=2,
-                images_mermaid=0,
-                images_skipped=0,
-                prompt_tokens=100,
-                completion_tokens=40,
-            ),
-        ]
-
-        conv_result_a = self._make_conv_result()
-        conv_result_b = self._make_conv_result()
-        vision_processor_mock = Mock(spec=DoclingProcessor)
-        vision_processor_mock.convert.side_effect = [conv_result_a, conv_result_b]
-
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        file_a = raw_inbox / "a.pdf"
-        file_b = raw_inbox / "b.pdf"
-        file_a.touch()
-        file_b.touch()
-
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].compute_docling_output_path.side_effect = [
-            output_dir / "a.md",
-            output_dir / "b.md",
-        ]
-
-        changes = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=file_a, checksum="aaa", status="new"),
-                DiscoveredFile(path=file_b, checksum="bbb", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
-
-        result = service.sync(changes=changes)
-
-        assert result.images_described == 5
-        assert result.images_mermaid == 1
-        assert result.images_skipped == 1
-        assert result.vision_prompt_tokens == 250
-        assert result.vision_completion_tokens == 100
-        assert result.processed_count == 2
-
-    def test_vision_describe_failure_counted_as_failed(self, mock_deps, tmp_path):
-        """When PDS.describe() raises, file is counted as failed, others continue."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.services.picture_description_service import PictureDescriptionService
-
-        pds_mock = Mock(spec=PictureDescriptionService)
-        pds_mock.describe.side_effect = [
-            RuntimeError("Vision LLM unavailable"),
-            self._make_pds_result(images_described=2, prompt_tokens=80, completion_tokens=30),
-        ]
-
-        conv_result_a = self._make_conv_result()
-        conv_result_b = self._make_conv_result()
-        vision_processor_mock = Mock(spec=DoclingProcessor)
-        vision_processor_mock.convert.side_effect = [conv_result_a, conv_result_b]
-
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        file_a = raw_inbox / "fail.pdf"
-        file_b = raw_inbox / "ok.pdf"
-        file_a.touch()
-        file_b.touch()
-
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].compute_docling_output_path.side_effect = [
-            output_dir / "fail.md",
-            output_dir / "ok.md",
-        ]
-
-        changes = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=file_a, checksum="aaa", status="new"),
-                DiscoveredFile(path=file_b, checksum="bbb", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
-
-        result = service.sync(on_error="skip", changes=changes)
-
-        assert result.failed_count == 1
-        assert result.processed_count == 1
-        # Failed file recorded in manifest
-        assert mock_deps["manifest"].record_failure.call_count == 1
-        # Successful file recorded in manifest
-        assert mock_deps["manifest"].record_success.call_count == 1
-
-    def test_cross_file_parallelism_both_files_in_manifest(self, mock_deps, tmp_path):
-        """Two docling files: both submitted concurrently, both appear in manifest success."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.services.picture_description_service import PictureDescriptionService
-
-        pds_mock = Mock(spec=PictureDescriptionService)
-        pds_mock.describe.return_value = self._make_pds_result(
-            images_described=1, prompt_tokens=50, completion_tokens=20
-        )
-
-        conv_result = self._make_conv_result()
-        vision_processor_mock = Mock(spec=DoclingProcessor)
-        vision_processor_mock.convert.return_value = conv_result
-
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        file_a = raw_inbox / "doc_a.pdf"
-        file_b = raw_inbox / "doc_b.pdf"
-        file_a.touch()
-        file_b.touch()
-
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].compute_docling_output_path.side_effect = [
-            output_dir / "doc_a.md",
-            output_dir / "doc_b.md",
-        ]
-
-        changes = DiscoveryResult(
-            new_files=[
-                DiscoveredFile(path=file_a, checksum="aaa", status="new"),
-                DiscoveredFile(path=file_b, checksum="bbb", status="new"),
-            ],
-            modified_files=[],
-            unchanged_files=[],
-        )
-
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
-
-        result = service.sync(changes=changes)
-
-        # Both files should appear in manifest success calls
-        assert mock_deps["manifest"].record_success.call_count == 2
-        success_paths = {
-            call.args[0] for call in mock_deps["manifest"].record_success.call_args_list
         }
-        assert file_a in success_paths
-        assert file_b in success_paths
-        assert result.processed_count == 2
-        assert result.images_described == 2  # 1 per file, summed
+    )
 
-    def test_vision_zero_fields_when_no_vision_configured(self, mock_deps):
-        """SyncResult vision fields are 0 when no vision is configured."""
-        service = _create_sync_service(mock_deps)
+    result = _sync(project, processor)
 
-        mock_deps["discovery"].discover_changes.return_value = _empty_discovery_result()
+    assert (result.failed_count, result.processed_count) == (1, 1)
+    assert _manifest(project)["bad.pdf"]["status"] == "failed"
+    assert reason in _manifest(project)["bad.pdf"]["error"]
+    assert not _ctx(project, "bad.md").exists()
+    assert _manifest(project)["good.pdf"]["status"] == "success"
+    assert result.failure_reasons == {str(project / "_nest_sources" / "bad.pdf"): reason}
 
-        result = service.sync()
 
-        assert result.vision_prompt_tokens == 0
-        assert result.vision_completion_tokens == 0
-        assert result.images_described == 0
-        assert result.images_mermaid == 0
-        assert result.images_skipped == 0
+def test_default_mode_continues_after_failures_and_fail_mode_stops_after_recording_one(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"a_fail.pdf": "x", "b_ok.pdf": "y"})
+    processor = ScriptedProcessor(crash={"a_fail.pdf": "First fails"})
 
-    def test_vision_phase1_convert_failure_counted_as_failed(self, mock_deps, tmp_path):
-        """When vision_docling_processor.convert() raises, file counted as failed."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.services.picture_description_service import PictureDescriptionService
+    default = _sync(project, processor)
+    assert (default.failed_count, default.processed_count) == (1, 1)
 
-        pds_mock = Mock(spec=PictureDescriptionService)
-        vision_processor_mock = Mock(spec=DoclingProcessor)
-        vision_processor_mock.convert.side_effect = RuntimeError("Docling crashed")
+    strict_project = _project(tmp_path / "strict", {"a_fail.pdf": "x", "b_ok.pdf": "y"})
+    strict = ScriptedProcessor(crash={"a_fail.pdf": "First fails"})
+    with pytest.raises(ProcessingError, match="a_fail.pdf.*First fails") as raised:
+        _sync(strict_project, strict, on_error="fail")
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert strict.attempted == ["a_fail.pdf"]
+    assert not (strict_project / "_nest_context" / "b_ok.md").exists()
+    # Both documents still need work: neither produced a prepared output.
+    pending = build_sync_service(strict_project, ScriptedProcessor()).discover()
+    assert {f.path.name for f in pending.new_files + pending.modified_files} == {
+        "a_fail.pdf",
+        "b_ok.pdf",
+    }
 
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        source_file = raw_inbox / "broken.pdf"
-        source_file.touch()
 
-        mock_deps["project_root"] = project_root
+def test_a_processor_skip_is_a_skipped_outcome_even_in_fail_mode(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"empty.pdf": "x"})
 
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=source_file, checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
+    result = _sync(
+        project, ScriptedProcessor(skip={"empty.pdf": "Empty document"}), on_error="fail"
+    )
 
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
+    assert (result.skipped_count, result.failed_count, result.processed_count) == (1, 0, 0)
+    assert _manifest(project)["empty.pdf"]["status"] == "skipped"
+    assert _manifest(project)["empty.pdf"]["error"] == "Empty document"
 
-        result = service.sync(on_error="skip", changes=changes)
 
-        assert result.failed_count == 1
-        assert result.processed_count == 0
-        mock_deps["manifest"].record_failure.assert_called_once()
-        # PDS.describe should NOT be called — file never reached Phase 2
-        pds_mock.describe.assert_not_called()
+def test_progress_advances_once_per_attempted_document_including_failures(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"1_ok.pdf": "a", "2_bad.pdf": "b", "3_crash.pdf": "c"})
+    processor = ScriptedProcessor(fail={"2_bad.pdf": "x"}, crash={"3_crash.pdf": "boom"})
+    progressed: list[str] = []
 
-    def test_vision_describe_failure_raises_on_fail_mode(self, mock_deps, tmp_path):
-        """When PDS.describe() raises and on_error='fail', ProcessingError is propagated."""
-        from nest.adapters.docling_processor import DoclingProcessor
-        from nest.core.exceptions import ProcessingError
-        from nest.services.picture_description_service import PictureDescriptionService
+    _sync(project, processor, progress_callback=progressed.append)
+    assert progressed == ["1_ok.pdf", "2_bad.pdf", "3_crash.pdf"]
 
-        pds_mock = Mock(spec=PictureDescriptionService)
-        pds_mock.describe.side_effect = RuntimeError("Vision LLM unavailable")
+    unchanged_progress: list[str] = []
+    _sync(project, ScriptedProcessor(), progress_callback=unchanged_progress.append)
+    assert unchanged_progress == ["2_bad.pdf", "3_crash.pdf"]  # failed documents are retried
 
-        conv_result = self._make_conv_result()
-        vision_processor_mock = Mock(spec=DoclingProcessor)
-        vision_processor_mock.convert.return_value = conv_result
 
-        project_root = tmp_path
-        raw_inbox = project_root / "_nest_sources"
-        raw_inbox.mkdir(parents=True)
-        output_dir = project_root / "_nest_context"
-        output_dir.mkdir(parents=True)
-        source_file = raw_inbox / "fail.pdf"
-        source_file.touch()
+def test_unchanged_project_attempts_nothing_and_reports_only_skips(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"a.pdf": "a"})
+    _sync(project)
+    processor = ScriptedProcessor()
+    progressed: list[str] = []
 
-        mock_deps["project_root"] = project_root
-        mock_deps["output"].compute_docling_output_path.return_value = output_dir / "fail.md"
+    result = _sync(project, processor, progress_callback=progressed.append)
 
-        changes = DiscoveryResult(
-            new_files=[DiscoveredFile(path=source_file, checksum="abc", status="new")],
-            modified_files=[],
-            unchanged_files=[],
-        )
+    assert (result.processed_count, result.skipped_count) == (0, 1)
+    assert processor.attempted == []
+    assert progressed == []
 
-        service = SyncService(
-            discovery=mock_deps["discovery"],
-            output=mock_deps["output"],
-            manifest=mock_deps["manifest"],
-            orphan=mock_deps["orphan"],
-            index=mock_deps["index"],
-            metadata=mock_deps["metadata"],
-            project_root=project_root,
-            picture_description_service=pds_mock,
-            vision_docling_processor=vision_processor_mock,
-        )
 
-        with pytest.raises(ProcessingError):
-            service.sync(on_error="fail", changes=changes)
+def test_failed_document_is_retried_next_sync_without_force(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"flaky.pdf": "x"})
+    _sync(project, ScriptedProcessor(fail={"flaky.pdf": "temporary"}))
+    assert _manifest(project)["flaky.pdf"]["status"] == "failed"
+
+    retried = _sync(project, ScriptedProcessor())
+
+    assert retried.processed_count == 1
+    assert _manifest(project)["flaky.pdf"]["status"] == "success"
+    assert _ctx(project, "flaky.md").read_text() == "Converted flaky.pdf"
+
+
+# -- commit, cleanup and index effects -----------------------------------------------
+
+
+def test_new_outputs_survive_cleanup_while_orphans_leave_manifest_output_and_index(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"keep.pdf": "k", "gone.pdf": "g"})
+    _sync(project)
+    (project / "_nest_sources" / "gone.pdf").unlink()
+    (project / "_nest_sources" / "fresh.pdf").write_text("f")
+
+    result = _sync(project)
+
+    assert (result.processed_count, result.orphans_removed) == (1, 1)
+    assert _ctx(project, "fresh.md").exists()
+    assert _ctx(project, "keep.md").exists()
+    assert not _ctx(project, "gone.md").exists()
+    assert set(_manifest(project)) == {"keep.pdf", "fresh.pdf"}
+    index = _index_text(project)
+    assert "fresh.md" in index
+    assert "keep.md" in index
+    assert "gone.md" not in index
+
+
+def test_activity_stages_report_finalization_in_order(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"a.pdf": "a"})
+    stages: list[str] = []
+
+    _sync(project, activity_callback=lambda activity: stages.append(activity.stage))
+
+    assert stages[-4:] == ["committing", "cleanup", "metadata", "indexing"]
+    assert "converting" in stages[:-4]
+
+
+def test_dry_run_with_providers_makes_no_requests_and_changes_nothing(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"a.md": "# A\n"})
+    text = FakeTextLLM(descriptions={"a.md": "desc"})
+
+    service = build_sync_service(project, ScriptedProcessor(), **_llm_services(text))
+    service.sync(dry_run=True)
+
+    assert text.call_count == 0
+    assert not (project / "_nest_context").exists() or not any(
+        (project / "_nest_context").iterdir()
+    )
+
+
+# -- collisions ----------------------------------------------------------------------
+
+
+def test_collision_decision_table_for_documents_and_images() -> None:
+    sources = Path("/app/_nest_sources")
+
+    def files(*names: str) -> list[DiscoveredFile]:
+        return [DiscoveredFile(path=sources / n, checksum=n, status="new") for n in names]
+
+    cases = {
+        ("report.pdf", "report.md"): (["report.md"], ["report.pdf"]),  # passthrough wins
+        ("report.md", "report.pdf"): (["report.md"], ["report.pdf"]),
+        ("report.docx", "report.pdf"): (["report.pdf"], ["report.docx"]),  # later wins
+        ("arch.png", "arch.md"): (["arch.md"], ["arch.png"]),  # images follow documents
+        ("flow.png", "flow.jpg"): (["flow.jpg"], ["flow.png"]),
+        ("report.pdf", "notes.txt"): (["report.pdf", "notes.txt"], []),  # no collision
+    }
+    for names, (expected_kept, expected_skipped) in cases.items():
+        kept, skipped = resolve_collisions(files(*names), sources)
+        assert sorted(f.path.name for f in kept) == sorted(expected_kept), names
+        assert [f.path.name for f in skipped] == expected_skipped, names
+        assert all(f.collision_reason for f in skipped), names
+
+
+def test_files_outside_the_sources_directory_are_kept_without_collision_checks() -> None:
+    outside = [
+        DiscoveredFile(path=Path("/elsewhere/a.pdf"), checksum="a", status="new"),
+        DiscoveredFile(path=Path("/elsewhere/a.md"), checksum="b", status="new"),
+    ]
+
+    kept, skipped = resolve_collisions(outside, Path("/app/_nest_sources"))
+
+    assert [f.path.name for f in kept] == ["a.pdf", "a.md"]
+    assert skipped == []
+
+
+def test_same_kind_collision_converts_the_later_source_and_persists_the_skip(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"report.docx": "a", "report.pdf": "b"})
+    processor = ScriptedProcessor()
+
+    result = _sync(project, processor)
+
+    assert processor.attempted == ["report.pdf"]
+    assert (result.processed_count, result.skipped_count) == (1, 1)
+    manifest = _manifest(project)
+    assert manifest["report.pdf"]["status"] == "success"
+    assert manifest["report.docx"]["status"] == "skipped"
+    assert "collision" in manifest["report.docx"]["error"].lower()
+
+
+def test_distinct_outputs_do_not_collide(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"report.pdf": "a", "notes.txt": "n"})
+
+    result = _sync(project)
+
+    assert (result.processed_count, result.skipped_count) == (2, 0)
+
+
+# -- index enrichment and glossary ---------------------------------------------------
+
+
+def test_descriptions_and_glossary_terms_reach_the_index_and_the_result(tmp_path: Path) -> None:
+    project = _project(
+        tmp_path, {"alpha.md": "The PDC meets weekly.\n", "beta.md": "The SOW is approved.\n"}
+    )
+    text = FakeTextLLM(
+        descriptions={"alpha.md": "Alpha overview", "beta.md": "Beta scope"},
+        glossary_rows={
+            "PDC": "| PDC | Acronym | Project Delivery Committee |",
+            "SOW": "| SOW | Acronym | Statement of Work |",
+        },
+    )
+    llm_messages: list[str] = []
+
+    result = _sync(
+        project,
+        collaborators=_llm_services(text),
+        llm_progress_callback=llm_messages.append,
+    )
+
+    index = _index_text(project)
+    assert "| alpha.md | 1 | Alpha overview |" in index
+    assert "| beta.md | 1 | Beta scope |" in index
+    glossary = (project / ".nest" / "glossary.md").read_text()
+    assert "| PDC | Acronym | Project Delivery Committee |" in glossary
+    assert "| SOW | Acronym | Statement of Work |" in glossary
+    assert (result.llm_files_enriched, result.llm_glossary_terms_added) == (2, 2)
+    assert (result.llm_prompt_tokens, result.llm_completion_tokens) == (20, 4)
+    assert (result.llm_glossary_prompt_tokens, result.llm_glossary_completion_tokens) == (40, 10)
+    assert result.enrichment_needed == 0
+    assert llm_messages == ["start", "2 descriptions, 2 glossary terms"]
+
+
+def test_without_providers_descriptions_stay_empty_and_are_reported_as_needed(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"alpha.md": "text\n"})
+    messages: list[str] = []
+
+    result = _sync(project, llm_progress_callback=messages.append)
+
+    assert "| alpha.md | 1 |  |" in _index_text(project)
+    assert result.enrichment_needed == 1
+    assert (result.llm_files_enriched, result.llm_glossary_terms_added) == (0, 0)
+    assert (result.llm_prompt_tokens, result.llm_glossary_prompt_tokens) == (0, 0)
+    assert not (project / ".nest" / "glossary.md").exists()
+    assert messages == []
+
+
+@pytest.mark.parametrize(
+    ("enrichment_only", "glossary_only"), [(True, False), (False, True)], ids=["text", "glossary"]
+)
+def test_either_provider_works_alone(
+    tmp_path: Path, enrichment_only: bool, glossary_only: bool
+) -> None:
+    project = _project(tmp_path, {"alpha.md": "The PDC meets.\n"})
+    text = FakeTextLLM(
+        descriptions={"alpha.md": "Alpha overview"},
+        glossary_rows={"PDC": "| PDC | Acronym | Project Delivery Committee |"},
+    )
+    services = _llm_services(text)
+    chosen = (
+        {"llm_enrichment": services["llm_enrichment"]}
+        if enrichment_only
+        else {"llm_glossary": services["llm_glossary"]}
+    )
+
+    result = _sync(project, collaborators=chosen)
+
+    assert (result.llm_files_enriched == 1) is enrichment_only
+    assert (result.llm_glossary_terms_added == 1) is glossary_only
+    assert ("Alpha overview" in _index_text(project)) is enrichment_only
+    assert (project / ".nest" / "glossary.md").exists() is glossary_only
+
+
+def test_enrichment_and_glossary_run_at_the_same_time(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"alpha.md": "The PDC meets.\n"})
+    text = FakeTextLLM(
+        descriptions={"alpha.md": "Alpha overview"},
+        glossary_rows={"PDC": "| PDC | Acronym | Project Delivery Committee |"},
+        rendezvous=threading.Barrier(2),
+    )
+
+    result = _sync(project, collaborators=_llm_services(text))
+
+    # Each call waits for the other; a sequential implementation breaks the barrier.
+    assert (result.llm_files_enriched, result.llm_glossary_terms_added) == (1, 1)
+
+
+@pytest.mark.parametrize("failing", ["enrichment", "glossary"])
+def test_one_failing_llm_task_does_not_block_the_other_or_the_sync(
+    tmp_path: Path, failing: str
+) -> None:
+    project = _project(tmp_path, {"alpha.md": "The PDC meets.\n"})
+    text = FakeTextLLM(
+        descriptions={"alpha.md": "Alpha overview"},
+        glossary_rows={"PDC": "| PDC | Acronym | Project Delivery Committee |"},
+        raise_for=failing,
+    )
+
+    result = _sync(project, collaborators=_llm_services(text))
+
+    assert result.processed_count == 1
+    assert (result.llm_files_enriched == 1) is (failing == "glossary")
+    assert (result.llm_glossary_terms_added == 1) is (failing == "enrichment")
+    assert "alpha.md" in _index_text(project)
+
+
+def test_both_llm_tasks_failing_still_completes_the_sync(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"alpha.md": "text\n"})
+    text = FakeTextLLM()  # every call fails
+
+    result = _sync(project, collaborators=_llm_services(text))
+
+    assert (result.processed_count, result.failed_count) == (1, 0)
+    assert (result.llm_files_enriched, result.llm_glossary_terms_added) == (0, 0)
+    assert "| alpha.md | 1 |  |" in _index_text(project)
+
+
+def test_enabling_providers_backfills_unchanged_sources_then_stays_quiet(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"alpha.md": "The PDC meets.\n"})
+    _sync(project)
+    text = FakeTextLLM(
+        descriptions={"alpha.md": "Alpha overview"},
+        glossary_rows={"PDC": "| PDC | Acronym | Project Delivery Committee |"},
+    )
+
+    backfill = _sync(project, collaborators=_llm_services(text))
+    requests_after_backfill = text.call_count
+    quiet = _sync(project, collaborators=_llm_services(text))
+
+    assert backfill.processed_count == 0
+    assert (backfill.llm_files_enriched, backfill.llm_glossary_terms_added) == (1, 1)
+    assert "Alpha overview" in _index_text(project)
+    assert (project / ".nest" / "glossary.md").exists()
+    assert text.call_count == requests_after_backfill
+    assert quiet.llm_files_enriched == 0
+
+
+def test_only_changed_documents_are_sent_for_glossary_and_description(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"alpha.md": "The PDC meets.\n", "beta.md": "The SOW signs.\n"})
+    text = FakeTextLLM(
+        descriptions={"alpha.md": "Alpha", "beta.md": "Beta"},
+        glossary_rows={"PDC": "| PDC | Acronym | Committee |", "SOW": "| SOW | Acronym | Work |"},
+    )
+    _sync(project, collaborators=_llm_services(text))
+    (project / "_nest_sources" / "beta.md").write_text("The SOW signs v2.\n")
+    text.enrichment_files.clear()
+
+    _sync(project, collaborators=_llm_services(text))
+
+    assert text.enrichment_files == ["beta.md"]
+
+
+def _glossary_system_prompt(tmp_path: Path, files: dict[str, str]) -> str:
+    project = _project(tmp_path, {"alpha.md": "The PDC meets.\n"})
+    for name, content in files.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    text = FakeTextLLM(glossary_rows={"PDC": "| PDC | Acronym | Committee |"})
+    _sync(project, collaborators={"llm_glossary": LLMGlossaryService(text, FileSystemAdapter())})
+    return text.glossary_prompts[0]
+
+
+def test_project_context_comes_from_docs_and_never_from_the_legacy_planning_directory(
+    tmp_path: Path,
+) -> None:
+    prompt = _glossary_system_prompt(
+        tmp_path,
+        {
+            f"{_LEGACY_PLANNING_OUTPUT_DIR}/project-context.md": "Legacy planning context\n",
+            "docs/project-context.md": "Current project context\n",
+        },
+    )
+
+    assert "Project context:\nCurrent project context" in prompt
+    assert "Legacy planning context" not in prompt
+
+
+def test_project_context_falls_back_to_the_context_directory_and_is_otherwise_absent(
+    tmp_path: Path,
+) -> None:
+    fallback = _glossary_system_prompt(
+        tmp_path / "fallback", {"_nest_context/project-context.md": "Context dir text\n"}
+    )
+    legacy_only = _glossary_system_prompt(
+        tmp_path / "legacy",
+        {f"{_LEGACY_PLANNING_OUTPUT_DIR}/project-context.md": "Legacy planning context\n"},
+    )
+
+    assert "Project context:\nContext dir text" in fallback
+    assert "Project context:" not in legacy_only
+    assert "Legacy planning context" not in legacy_only
+
+
+# -- vision ---------------------------------------------------------------------------
+
+
+def _vision(describer: FakePictureDescriber, processor: FakeDoclingProcessor) -> dict[str, object]:
+    return {"picture_description_service": describer, "vision_docling_processor": processor}
+
+
+def test_documents_go_through_the_vision_pass_and_usage_is_summed_per_document(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"a.pdf": "a", "b.pdf": "b"})
+    describer = FakePictureDescriber(
+        {
+            "a.pdf": PictureDescriptionResult(
+                images_described=3, images_mermaid=1, prompt_tokens=200, completion_tokens=80
+            ),
+            "b.pdf": PictureDescriptionResult(
+                images_described=1, images_skipped=2, prompt_tokens=50, completion_tokens=20
+            ),
+        }
+    )
+    docling = FakeDoclingProcessor()
+    processor = ScriptedProcessor()
+
+    result = _sync(project, processor, collaborators=_vision(describer, docling))
+
+    assert sorted(docling.converted) == ["a.pdf", "b.pdf"]
+    assert processor.attempted == []  # the plain conversion path is not used
+    assert (_ctx(project, "a.md").read_text()).strip() == "Converted a.pdf"
+    assert {name: entry["status"] for name, entry in _manifest(project).items()} == {
+        "a.pdf": "success",
+        "b.pdf": "success",
+    }
+    assert (result.images_described, result.images_mermaid, result.images_skipped) == (4, 1, 2)
+    assert (result.vision_prompt_tokens, result.vision_completion_tokens) == (250, 100)
+    assert result.processed_count == 2
+
+
+def test_without_vision_documents_use_the_plain_path_and_report_no_vision_usage(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"report.pdf": "a"})
+    processor = ScriptedProcessor()
+
+    result = _sync(project, processor)
+
+    assert processor.attempted == ["report.pdf"]
+    assert (result.images_described, result.images_mermaid, result.images_failed) == (0, 0, 0)
+    assert (result.vision_prompt_tokens, result.vision_completion_tokens) == (0, 0)
+
+
+def test_passthrough_files_never_reach_the_vision_pass(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"notes.md": "# Notes\n"})
+    describer = FakePictureDescriber({})
+    docling = FakeDoclingProcessor()
+
+    result = _sync(project, collaborators=_vision(describer, docling))
+
+    assert docling.converted == []
+    assert describer.described == []
+    assert _ctx(project, "notes.md").read_text() == "# Notes\n"
+    assert result.processed_count == 1
+
+
+def test_vision_failures_are_isolated_per_document_and_retried_on_the_next_sync(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"1_unreadable.pdf": "a", "2_broken.pdf": "b", "3_ok.pdf": "c"})
+    ok = PictureDescriptionResult(images_described=1, prompt_tokens=10, completion_tokens=5)
+    describer = FakePictureDescriber(
+        {
+            "1_unreadable.pdf": PictureDescriptionResult(images_failed=2),
+            "2_broken.pdf": RuntimeError("Vision LLM unavailable"),
+            "3_ok.pdf": ok,
+        }
+    )
+
+    result = _sync(project, collaborators=_vision(describer, FakeDoclingProcessor()))
+
+    assert (result.failed_count, result.processed_count) == (2, 1)
+    manifest = _manifest(project)
+    assert "2 required image descriptions failed" in manifest["1_unreadable.pdf"]["error"]
+    assert "Vision LLM unavailable" in manifest["2_broken.pdf"]["error"]
+    assert manifest["3_ok.pdf"]["status"] == "success"
+    assert not _ctx(project, "1_unreadable.md").exists()
+    assert not _ctx(project, "2_broken.md").exists()
+    assert (result.images_described, result.images_failed) == (1, 2)
+
+    recovered = FakePictureDescriber(
+        dict.fromkeys(("1_unreadable.pdf", "2_broken.pdf", "3_ok.pdf"), ok)
+    )
+    retry = _sync(project, collaborators=_vision(recovered, FakeDoclingProcessor()))
+
+    assert recovered.described == ["1_unreadable.pdf", "2_broken.pdf"]
+    assert (retry.processed_count, retry.failed_count) == (2, 0)
+    assert _ctx(project, "1_unreadable.md").exists()
+
+
+def test_vision_conversion_failure_is_a_failed_document_and_later_documents_continue(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"1_bad.pdf": "a", "2_ok.pdf": "b"})
+    describer = FakePictureDescriber({"2_ok.pdf": PictureDescriptionResult(images_described=1)})
+    docling = FakeDoclingProcessor(fail={"1_bad.pdf": "layout model crashed"})
+
+    result = _sync(project, collaborators=_vision(describer, docling))
+
+    assert (result.failed_count, result.processed_count) == (1, 1)
+    assert (
+        "Docling convert failed: layout model crashed" in _manifest(project)["1_bad.pdf"]["error"]
+    )
+    assert describer.described == ["2_ok.pdf"]
+
+
+def test_vision_failure_raises_in_fail_mode_and_writes_no_output(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"a.pdf": "a"})
+    describer = FakePictureDescriber({"a.pdf": RuntimeError("Vision LLM unavailable")})
+
+    with pytest.raises(ProcessingError):
+        _sync(project, on_error="fail", collaborators=_vision(describer, FakeDoclingProcessor()))
+
+    assert not _ctx(project, "a.md").exists()
+
+
+def test_image_needing_a_description_without_vision_is_a_failed_document_that_retries(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path, {"flow.png": "x", "notes.png": "y"})
+    image_processor = FakeDoclingProcessor(picture_in=("flow.png",))
+
+    result = _sync(project, collaborators={"image_docling_processor": image_processor})
+
+    flow = str(project / "_nest_sources" / "flow.png")
+    assert (result.failed_count, result.processed_count) == (1, 1)
+    assert result.needs_llm_files == [flow]
+    assert result.failure_reasons == {flow: "requires LLM image description"}
+    assert _manifest(project)["flow.png"]["status"] == "failed"
+    assert not _ctx(project, "flow.md").exists()
+    assert "Converted notes.png" in _ctx(project, "notes.md").read_text()
+
+    describer = FakePictureDescriber({"flow.png": PictureDescriptionResult(images_described=1)})
+    retry = _sync(
+        project,
+        collaborators=_vision(describer, FakeDoclingProcessor(picture_in=("flow.png",))),
+    )
+
+    assert (retry.processed_count, retry.failed_count) == (1, 0)
+    assert _ctx(project, "flow.md").exists()
