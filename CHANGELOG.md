@@ -2,6 +2,13 @@
 
 All notable changes to Nest.
 
+## [3.1.3](https://github.com/jbb10/nest/compare/v3.1.2...v3.1.3) (2026-11-29)
+
+
+### Testing
+
+* slim the test suite and test at the right seams ([#89](https://github.com/jbb10/nest/issues/89)) ([7a39664](https://github.com/jbb10/nest/commit/7a3966441b306c238bf43eaa1dc4220250735691))
+
 ## [3.1.2](https://github.com/jbb10/nest/compare/v3.1.1...v3.1.2) (2026-11-28)
 
 
