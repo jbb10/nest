@@ -112,7 +112,7 @@ jobs:
 
       - name: Upload test durations
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-unit
           path: test-reports/unit.xml
@@ -194,7 +194,7 @@ jobs:
 
       - name: Upload test durations
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-e2e-${{ runner.os }}
           path: test-reports/e2e.xml
