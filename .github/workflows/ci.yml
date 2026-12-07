@@ -52,7 +52,7 @@ jobs:
       - name: Set up uv
         # Pinned to the full version: setup-uv stopped publishing major/minor
         # tags after v8 (immutable releases only).
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -97,7 +97,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -139,7 +139,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -234,7 +234,7 @@ jobs:
           echo "UV_TOOL_BIN_DIR=${RUNNER_TEMP}/nest-smoke-tool-bin" >> "$GITHUB_ENV"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           # The fresh resolution ignores uv.lock, so key the cache on the
