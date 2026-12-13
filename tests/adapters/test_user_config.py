@@ -71,6 +71,25 @@ def test_save_creates_missing_directories_and_overwrites_all_fields(tmp_path: Pa
     assert adapter.config_path() == tmp_path / "nested" / "nest" / "config.toml"
 
 
+@pytest.mark.parametrize(
+    ("source", "version"),
+    [
+        ('file:///Local/"Nest"', "3.1.2"),
+        (r"file:///C:\nest", "3.1.2"),
+        ("file:///📂/nest\x7f\n", "3.1.2"),
+        ("file:///nest", 'dev"build\\1'),
+    ],
+    ids=["quoted-source", "backslash-source", "unicode-and-controls", "escaped-version"],
+)
+def test_save_preserves_install_strings(tmp_path: Path, source: str, version: str) -> None:
+    adapter = UserConfigAdapter(config_dir=tmp_path)
+    config = _config(source, version, datetime(2026, 2, 12, tzinfo=UTC))
+
+    adapter.save(config)
+
+    assert adapter.load() == config
+
+
 def test_default_config_uses_current_version_and_round_trips(tmp_path: Path) -> None:
     before = datetime.now(tz=UTC)
     config = create_default_config()

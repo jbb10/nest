@@ -6,6 +6,7 @@ that tracks installation source and version for self-update support.
 
 from __future__ import annotations
 
+import json
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +54,12 @@ def create_default_config() -> UserConfig:
     )
 
 
+def _toml_string(value: str) -> str:
+    """Quote a TOML basic string without emitting JSON surrogate pairs."""
+    # TOML also requires escaping DEL, which JSON leaves literal.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
 def _serialize_toml(config: UserConfig) -> str:
     """Serialize UserConfig to TOML string.
 
@@ -67,9 +74,9 @@ def _serialize_toml(config: UserConfig) -> str:
     """
     return (
         "[install]\n"
-        f'source = "{config.install.source}"\n'
-        f'installed_version = "{config.install.installed_version}"\n'
-        f'installed_at = "{config.install.installed_at.isoformat()}"\n'
+        f"source = {_toml_string(config.install.source)}\n"
+        f"installed_version = {_toml_string(config.install.installed_version)}\n"
+        f"installed_at = {_toml_string(config.install.installed_at.isoformat())}\n"
     )
 
 
